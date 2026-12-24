@@ -25,7 +25,10 @@ class Sandbox(TempHome):
         super().setUp()
         for name in (".zcode", ".claude", ".qwenworkcn", ".trae-cn"):
             (self.home / name).mkdir()
-        env = {"APPDATA": str(self.home / "AppData"), "LOCALAPPDATA": str(self.home / "LocalAppData"), "ZCODE_LOG_DIR": str(self.home / "zcode-log")}
+        # 命令行入口不带参数时，按"当前用户的主目录"检测智能体。主目录也要指进沙盒，否则测试能不能过，
+        # 取决于跑测试的这台机器自己装没装 ZCode / Claude Code（没装的机器上会误报失败）
+        env = {"HOME": str(self.home), "USERPROFILE": str(self.home),
+               "APPDATA": str(self.home / "AppData"), "LOCALAPPDATA": str(self.home / "LocalAppData"), "ZCODE_LOG_DIR": str(self.home / "zcode-log")}
         for var in ENV_VARS:
             env[var] = str(self.home / "cfg" / var.lower())
         patcher = mock.patch.dict(os.environ, env)

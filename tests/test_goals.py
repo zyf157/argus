@@ -444,7 +444,7 @@ class LedgerTests(Workspace):
         gitdir.mkdir()
         (gitdir / "index").write_bytes(make_index(["a.py"]))
         (self.ws / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
-        self.assertEqual(ledger._git_dir(str(self.ws)), (gitdir, self.ws))
+        self.assertEqual(ledger._git_dir(str(self.ws)), (gitdir.resolve(), self.ws.resolve()))   # 返回的是解析过的真实路径（临时目录可能是 8.3 短写法）
         (self.ws / ".git").write_text("garbage", encoding="utf-8")
         self.assertIsNone(ledger._git_dir(str(self.ws)))
 
