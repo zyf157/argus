@@ -1,0 +1,4 @@
+# 文本文件按平台处理换行；仓库里一律存 LF
+* text=auto
+# shell 脚本必须保持 LF：带 \r 的脚本在 bash 里会报 "$'\r': command not found"
+*.sh text eol=lf

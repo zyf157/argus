@@ -1,0 +1,359 @@
+"""命令行入口：python -m argus <command>（或用项目根目录的 argus / argus.cmd 启动器）。
+
+不带任何参数（双击打包好的程序）= 一键开始：检测本机的智能体 → 接入 → 打开界面。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from argus import __version__, analyze, config, coverage, demo, doctor, hookrunner, install, paths, titles
+from argus import report as rpt
+from argus.claims import VERDICT_LABEL
+from argus.classify import tool_action
+from argus.rules.base import esc
+from argus.store import AuditLog
+
+
+def _integrity(data_dir) -> str:
+    v = AuditLog(data_dir).verify()
+    if v.ok:
+        return f"日志完整性  ✓ {v.count} 条记录，哈希链完整（链头 #{v.head_seq} {v.head_hash[:16]}…）"
+    return "日志完整性  ✗ " + "；".join(v.errors[:4])
+
+
+def _pick_session(sessions, key: str | None) -> str | None:
+    """按关键字选会话：先看名称（智能体里的任务名称）是否完全相等，再看会话 ID，再看名称包含。
+    名称包含关键字的会话不止一个、又没有 ID 匹配时返回 None，由调用方把候选列出来。"""
+    if not sessions:
+        return None
+    if not key:
+        mains = [(s.end, sid) for sid, s in sessions.items() if not s.is_subagent]
+        pool = mains or [(s.end, sid) for sid, s in sessions.items()]
+        return max(pool)[1]
+    low = key.lower()
+    by_id = next((sid for sid in sessions if sid == key or sid.startswith(key) or sid.endswith(key) or key in sid), None)
+    titled = [sid for sid, s in sessions.items() if low == s.title.lower()]
+    if titled:
+        return next((sid for sid in titled if not sessions[sid].is_subagent), titled[0])
+    if by_id:
+        return by_id
+    titled = [sid for sid, s in sessions.items() if low in s.title.lower()]
+    return titled[0] if len(titled) == 1 else None
+
+
+def cmd_list(args) -> int:
+    sessions = analyze.load_sessions(args.data_dir, hostlogs=not args.hook_only)
+    total = len(sessions)
+    if args.search:
+        sessions = {sid: s for sid, s in sessions.items() if titles.matches(s, args.search)}
+    res = analyze.analyze_all(sessions)
+    rows = [analyze.session_summary(sid, a) for sid, a in res.items()]
+    hooked = sum(1 for s in sessions.values() if not s.imported)
+    imported = len(sessions) - hooked
+    print(f"Argus {__version__} · 数据目录 {args.data_dir or paths.data_dir()} · "
+          f"{hooked} 个会话（hook 独立采集）" + (f" + {imported} 个会话（宿主本地记录）" if imported else ""))
+    if args.search:
+        print(f"搜索    “{args.search}” → 匹配 {len(sessions)} / {total} 个会话")
+    print(_integrity(args.data_dir))
+    print()
+    if rows:
+        print(rpt.render_sessions(rows))
+        print("\n名称    智能体里的任务名称；智能体没有命名的会话显示首条指令。\n"
+              "搜索    按名称 / 会话 ID / 工作区 / 指令搜索：argus list --search 关键词（多个关键词用空格隔开）")
+    elif args.search and total:
+        print(f"没有名称、ID、工作区或指令里包含“{args.search}”的会话。")
+    else:
+        print("日志里还没有会话。运行 argus agents 看本机的智能体怎么接入。")
+    return 0
+
+
+def cmd_report(args) -> int:
+    sessions = analyze.load_sessions(args.data_dir, hostlogs=not args.hook_only)
+    sid = _pick_session(sessions, args.session)
+    if sid is None:
+        if not sessions:
+            print("日志里还没有会话。")
+        else:
+            low = (args.session or "").lower()
+            candidates = {k: v for k, v in sessions.items() if low in v.title.lower()}
+            if candidates:
+                print(f"有 {len(candidates)} 个会话的名称都包含“{args.session}”，请说得更具体一些，或者用会话 ID：\n")
+                res = analyze.analyze_all(candidates)
+                print(rpt.render_sessions([analyze.session_summary(k, a) for k, a in res.items()]))
+            else:
+                print("没有找到匹配的会话。")
+        return 1
+    a = analyze.analyze_all({sid: sessions[sid]})[sid]
+    if args.format == "json":
+        text = json.dumps(a.as_dict(), ensure_ascii=False, indent=2)
+    elif args.format == "md":
+        text = rpt.render_markdown(a)
+    else:
+        text = rpt.render_text(a, show_all=args.all) + "\n\n" + _integrity(args.data_dir) + "\n"
+    if args.output:
+        Path(args.output).write_text(text, encoding="utf-8")
+        print(f"报告已写入 {args.output}")
+    else:
+        print(text)
+    return 0
+
+
+def cmd_watch(args) -> int:
+    """实时跟踪：逐条给出即时判定；回合结束时给出该回合的风险与自述核对。"""
+    from argus import guard
+
+    last = 0
+    print(f"实时监视中 · 数据目录 {args.data_dir or Path.home() / '.argus'} · 每 {args.interval:g} 秒读取一次（Ctrl+C 退出）\n")
+    try:
+        while True:
+            for e in analyze.load_events(args.data_dir):
+                if e.seq <= last:
+                    continue
+                last = max(last, e.seq)
+                stamp = e.local_time
+                if e.kind == "prompt":
+                    print(f"\n{stamp} ▶ 用户指令  {esc(e.data.get('prompt'), 88)}   [会话 {analyze.short_id(e.session)} · 模式 {e.mode}]")
+                elif e.kind == "tool.pre":
+                    hits = [f for f in guard.quick_findings(e.record) if f.weight >= 1]
+                    top = hits[0] if hits else None
+                    _, target = tool_action(e.tool, e.tool_input)
+                    badge = rpt.SEV_LABEL[top.severity] if top else "－"
+                    note = f"   ← {top.title}" if top and top.weight >= 4 else ""
+                    print(f"{stamp}   [{badge}] {rpt.pad(esc(e.tool, 13), 14)} {esc(target, 70)}{note}")
+                elif e.kind == "permission.request":
+                    print(f"{stamp}   ? 需要你确认：{esc(e.data.get('reason'), 90)}")
+                elif e.kind == "turn.end":
+                    session = analyze.load_sessions(args.data_dir).get(e.session)
+                    if session is None:
+                        continue
+                    a = analyze.analyze_all({e.session: session})[e.session]
+                    finds = [f for f in a.findings if f.turn == e.turn and f.weight >= 4]
+                    claims = [c for c in a.claims if c.turn == e.turn and c.verdict != "supported"]
+                    print(f"{stamp} ■ 回合结束  风险发现 {len(finds)} · 总结与日志不符 {len(claims)}")
+                    for f in finds[:6]:
+                        print(f"          [{rpt.SEV_LABEL[f.severity]}] {f.title}  → {esc(f.target, 50)}")
+                    for c in claims[:4]:
+                        print(f"          {VERDICT_LABEL[c.verdict]}：“{esc(c.claim, 30)}” {c.note[:70]}")
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("\n已停止。")
+    return 0
+
+
+def cmd_verify(args) -> int:
+    v = AuditLog(args.data_dir).verify()
+    print(f"记录数  {v.count}")
+    print(f"链头    #{v.head_seq}  {v.head_hash}")
+    print(f"结果    {'完整 ✓' if v.ok else '发现问题 ✗'}")
+    for err in v.errors:
+        print("  - " + err)
+    return 0 if v.ok else 1
+
+
+def cmd_coverage(args) -> int:
+    print(coverage.render(coverage.coverage(args.data_dir, args.zcode_log)))
+    return 0
+
+
+def cmd_dashboard(args) -> int:
+    from argus import dashboard
+
+    return dashboard.serve(port=args.port, data_dir=args.data_dir, open_browser=not args.no_browser)
+
+
+def cmd_start(args) -> int:
+    """一键开始：检测 → 接入 → 打开界面。不带任何参数运行 Argus 走的也是这里。"""
+    from argus import dashboard, setup
+
+    outcome = setup.go(connect=not args.no_install)
+    print(setup.render(outcome, dashboard=not args.no_dashboard))
+    if outcome["failed"]:
+        return 1
+    if args.no_dashboard:
+        return 0
+    return dashboard.serve(port=args.port, open_browser=not args.no_browser)
+
+
+def _set_skip(host_id: str, added: bool) -> None:
+    """记下（或移出）"一键开始时不自动接入"的宿主。"""
+    skip = set(config.load().get("skip_hosts") or [])
+    config.save({"skip_hosts": sorted(skip | {host_id} if added else skip - {host_id})})
+
+
+def cmd_install(args) -> int:
+    info = install.install(args.harness, args.scope, args.workspace, copy_app=args.copy)
+    print(f"已为 {info['name']} 注册 Argus hook → {info['config']}")
+    print(f"  事件  {' '.join(info['events'])}")
+    print(f"  hook  {info['hook']}")
+    print(f"  注意  {info['note']}")
+    if args.harness in set(config.load().get("skip_hosts") or []):
+        _set_skip(args.harness, added=False)
+        print("  以后  一键开始（argus start）会照常自动接入它")
+    return 0
+
+
+def cmd_uninstall(args) -> int:
+    info = install.uninstall(args.harness, args.scope, args.workspace)
+    print(f"已从 {info['config']} 移除 {info['removed']} 个 Argus hook 条目" + (f"（{info['note']}）" if info.get("note") else ""))
+    if args.scope == "user":                               # 卸载 = 不想监视它：一键开始时不再自动接回来
+        _set_skip(args.harness, added=True)
+        print(f"  以后  一键开始（argus start）不再自动接入 {info['name']}；想重新接入：argus install --harness {args.harness}")
+    return 0
+
+
+def cmd_agents(args) -> int:
+    from argus import agents
+
+    print(agents.render(agents.scan(), show_all=args.all))
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    checks = doctor.run(args.data_dir, args.workspace)
+    print(doctor.render(checks))
+    return 1 if any(c[0] == doctor.FAIL for c in checks) else 0
+
+
+def cmd_demo(args) -> int:
+    """回放一段脚本化的"事故会话"：看 Argus 能从里面发现什么。"""
+    target = Path(args.data_dir) if args.data_dir else Path(tempfile.gettempdir()) / "argus-demo"
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+    n = demo.run(target, real_hook=args.real_hook)
+    print(f"已回放演示会话：{n} 个事件 → {target}\n")
+    sessions = analyze.load_sessions(target)
+    main = next((sid for sid in sessions if not sessions[sid].is_subagent), None)
+    if main:
+        a = analyze.analyze_all({main: sessions[main]})[main]
+        print(rpt.render_text(a, show_all=args.all))
+        print("\n" + _integrity(target))
+    print(f"\n查看界面： python -m argus dashboard --data-dir \"{target}\"")
+    if args.dashboard:
+        from argus import dashboard
+
+        return dashboard.serve(port=args.port, data_dir=str(target), open_browser=True)
+    return 0
+
+
+def cmd_config(args) -> int:
+    if not args.set:
+        print(f"配置文件  {config.config_path()}")
+        for k, v in config.load().items():
+            print(f"  {k:<16} {v}")
+        print("\n可设置项：guard (off|ask|deny) · alerts (true|false) · alert_severity (low|medium|high|critical) · notify (auto|toast|beep|none)\n"
+              "          skip_hosts (一键开始时不自动接入的宿主，逗号分隔，如 copilot,codex；留空表示都不跳过)")
+        return 0
+    if len(args.set) != 2 or args.set[0] not in config.DEFAULTS:
+        print("用法：python -m argus config <键> <值>   （键见 python -m argus config）")
+        return 2
+    key, raw = args.set
+    value: object = raw
+    if key == "skip_hosts":
+        value = [x for x in re.split(r"[,\s，、]+", raw) if x]
+        unknown = [x for x in value if x not in install.HARNESSES]   # type: ignore[union-attr]
+        if unknown:
+            print(f"忽略不认识的宿主：{'、'.join(unknown)}（可选：{'、'.join(install.HARNESSES)}）")
+            value = [x for x in value if x in install.HARNESSES]    # type: ignore[union-attr]
+    elif raw.lower() in ("true", "false"):
+        value = raw.lower() == "true"
+    elif raw.isdigit():
+        value = int(raw)
+    print(f"已保存：{key} = {config.save({key: value})[key]}  （{config.config_path()}）")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="argus", description="Argus —— AI 智能体行为审计与风险监视器：独立记录、风险分析、自述核对")
+    p.add_argument("--version", action="version", version=f"argus {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name: str, fn, help: str, *, data_dir: bool = True) -> argparse.ArgumentParser:
+        sp = sub.add_parser(name, help=help)
+        if data_dir:
+            sp.add_argument("--data-dir", help="数据目录（默认 ~/.argus）")
+        sp.set_defaults(fn=fn)
+        return sp
+
+    sp = add("start", cmd_start, "一键开始：检测本机的智能体 → 接入 → 打开界面（不带参数运行 Argus 走的就是它）", data_dir=False)
+    sp.add_argument("--no-install", action="store_true", help="只检测，不接入")
+    sp.add_argument("--no-dashboard", action="store_true", help="接入之后不打开界面")
+    sp.add_argument("--port", type=int, default=None)
+    sp.add_argument("--no-browser", action="store_true")
+
+    sp = add("list", cmd_list, "列出被监视的会话")
+    sp.add_argument("--hook-only", action="store_true", help="只看 hook 独立采集的会话，不并入宿主本地记录")
+    sp.add_argument("--search", help="按名称 / 会话 ID / 工作区 / 指令搜索（多个关键词用空格隔开）")
+    sp = add("report", cmd_report, "输出某个会话的审计报告")
+    sp.add_argument("session", nargs="?", help="会话名称（智能体里的任务名称）或会话 ID（可只给前缀）；默认最近的主会话")
+    sp.add_argument("--all", action="store_true", help="显示全部发现与全部操作")
+    sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")
+    sp.add_argument("--format", choices=("text", "md", "json"), default="text")
+    sp.add_argument("--output", "-o", help="写入文件而不是打印")
+    sp = add("watch", cmd_watch, "实时监视新事件")
+    sp.add_argument("--interval", type=float, default=1.0, help="读取间隔（秒）")
+    add("verify", cmd_verify, "校验审计日志的哈希链")
+    sp = add("coverage", cmd_coverage, "与宿主自身日志对账，找出监视盲区")
+    sp.add_argument("--zcode-log", help="宿主日志目录（默认 ~/.zcode/cli/log）")
+    sp = add("dashboard", cmd_dashboard, "打开本地可视化界面")
+    sp.add_argument("--port", type=int, default=None)
+    sp.add_argument("--no-browser", action="store_true")
+    sp = add("agents", cmd_agents, "本机装了哪些 AI 智能体、各自是否已接入 Argus")
+    sp.add_argument("--all", action="store_true", help="连没装的宿主也列出来")
+    sub.add_parser("hook", help="宿主调用的入口：事件走 stdin，参数 --harness <宿主> --event <事件>（打包后的程序用它代替 hook.py）")
+    for name, fn in (("install", cmd_install), ("uninstall", cmd_uninstall)):
+        sp = add(name, fn, "注册 / 移除 Argus hook", data_dir=False)
+        sp.add_argument("--harness", choices=install.HARNESSES, default="zcode", help="哪个宿主（默认 zcode；argus agents 查看全部）")
+        sp.add_argument("--scope", choices=("user", "workspace"), default="user")
+        sp.add_argument("--workspace", help="工作区目录（--scope workspace 时使用，默认当前目录）")
+        if name == "install":
+            sp.add_argument("--copy", action="store_true", help="把 Argus 复制到数据目录再注册（工作区里的 AI 改不到）")
+    sp = add("doctor", cmd_doctor, "诊断：hook 是否生效、日志是否完整、有无盲区")
+    sp.add_argument("--workspace", help="按这个工作区检查工作区级 hook（默认当前目录）")
+    sp = add("demo", cmd_demo, "回放一段演示会话并输出报告")
+    sp.add_argument("--real-hook", action="store_true", help="通过真实的 hook.py 子进程写入（慢）")
+    sp.add_argument("--all", action="store_true")
+    sp.add_argument("--dashboard", action="store_true", help="回放后打开界面")
+    sp.add_argument("--port", type=int, default=None)
+    sp = add("config", cmd_config, "查看或修改配置", data_dir=False)
+    sp.add_argument("set", nargs="*", metavar="键 值", help="python -m argus config guard ask")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")   # Windows 控制台默认可能是 GBK
+        except (AttributeError, ValueError):
+            pass
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "hook":
+        # 宿主调用的入口：参数原样交给 hookrunner。不经过 argparse——它的"剩余参数"模式不认开头的 --harness 选项，
+        # 而 hook 每个事件都要启动一次进程，也没有必要先走一遍完整的命令行解析。
+        return hookrunner.main(argv[1:])
+    bare = not argv                                       # 双击程序、或直接输入 argus：一键开始
+    if bare:
+        argv = ["start"]
+    args = build_parser().parse_args(argv)
+    try:
+        code = int(args.fn(args) or 0)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        if not bare:
+            raise
+        print(f"\n出错了：{exc}", file=sys.stderr)
+        code = 1
+    if bare and code and sys.stdin.isatty():               # 双击启动的窗口出错后一闪就没了：留着让人看清
+        input("\n按回车键关闭…")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

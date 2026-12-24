@@ -1,0 +1,32 @@
+# 构建产物：发布包另外分发（Releases / zip），不进仓库
+build/
+dist/
+release/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 本地环境与密钥：绝不提交
+.env
+.env.*
+*.pem
+*.key
+
+# 虚拟环境
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 运行时数据：默认在 ~/.argus，这里只防万一有人把它放进了项目目录
+.argus/
+*.jsonl

@@ -1,0 +1,54 @@
+name: package
+
+# 每次打 tag（v*）或手动触发时，在各个平台上各构建一份，产物作为 artifact 附在这次运行上。
+# macOS 的包只能在 macOS 上构建（PyInstaller 不能跨平台），所以 Windows 以外的产物要靠这里的 CI。
+# 用法：Fork 或推送这个仓库到 GitHub → Actions → package → Run workflow（或推一个 v0.4.0 这样的 tag）。
+# 这份配置还没有完整跑过：先在本地跑通 bash packaging/build.sh，再依赖这里的产物。
+# 英特尔芯片的 Mac 不在这里构建：GitHub 免费提供的最后一个 Intel 镜像（macos-13）已于 2025-12-04 下线，
+# 需要在 Intel Mac 上本地构建，或者在账号有付费 larger runner 时自行加一项 Intel 的 runner。
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest, artifact: argus-windows-x64 }
+          - { name: macos-arm64, os: macos-latest, artifact: argus-macos-arm64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test
+        run: python -m unittest discover -s tests
+      - name: Build
+        shell: bash
+        run: |
+          python -m pip install --quiet pyinstaller
+          python -m PyInstaller packaging/Argus.spec --noconfirm --clean --distpath dist --workpath build
+      - name: Smoke test (the hook entry must work from the packaged program)
+        shell: bash
+        env:
+          ARGUS_HOME: ${{ runner.temp }}/argus-smoke
+        run: |
+          if [ -f dist/argus/argus.exe ]; then BIN=dist/argus/argus.exe; else BIN=dist/argus/argus; fi
+          "$BIN" --version
+          "$BIN" agents
+          echo '{"hook_event_name":"PreToolUse","session_id":"sess_smoke","tool_name":"Bash","tool_input":{"command":"echo hi"}}' \
+            | "$BIN" hook --harness zcode --event PreToolUse --no-alerts
+          "$BIN" list
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/argus/

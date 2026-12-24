@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Argus · AI 行为审计</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo" aria-hidden="true">◉</span> Argus <span class="sub">AI 行为审计</span></div>
+    <div class="status">
+      <span id="integrity" class="badge">连接中…</span>
+      <span id="live" class="badge live">实时</span>
+    </div>
+    <div class="actions">
+      <span id="datadir" class="muted mono" title="审计日志所在目录"></span>
+      <a id="export-md" class="btn" href="#" download>导出 Markdown</a>
+      <a id="export-json" class="btn" href="#" download>导出 JSON</a>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <div class="side-top">
+        <div class="side-head"><span>会话</span><span id="session-count" class="muted"></span></div>
+        <div class="side-search">
+          <input id="search" type="search" placeholder="搜索会话名称 / ID / 工作区 / 指令" autocomplete="off" spellcheck="false"
+                 aria-label="搜索会话">
+          <kbd title="按 / 或 Ctrl+K 聚焦搜索；回车打开第一个结果；Esc 清空">/</kbd>
+        </div>
+      </div>
+      <div id="sessions" class="sessions"></div>
+    </aside>
+    <section id="content" class="content">
+      <div class="empty">
+        <h2>还没有任何记录</h2>
+        <p>Argus 通过宿主（ZCode / Claude Code / WorkBuddy / Codex / Copilot 等）的 hook 独立记录 AI 的每一次操作；没有 hook 的宿主（如千问办公）则读取它的本地会话记录。hook 在会话启动时加载：</p>
+        <pre>python -m argus install --harness zcode --scope user --copy
+<em>然后新开一个会话。</em></pre>
+        <p class="muted">想先看看效果？运行 <code>python -m argus demo --dashboard</code> 回放一段演示会话。</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+  <script src="/views.js"></script>
+</body>
+</html>

@@ -1,0 +1,249 @@
+"""仪表盘后端：接口、Host 校验、静态文件白名单、导出。在随机端口上真实起一个服务来测。"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from unittest import mock
+
+from support import TempHome, rec  # noqa: E402
+
+from argus import dashboard, demo  # noqa: E402
+from argus.dashboard import CSP, State, make_handler  # noqa: E402
+from argus.store import AuditLog  # noqa: E402
+
+
+class DashboardApiTests(TempHome):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = None
+
+    def setUp(self):
+        super().setUp()
+        demo.run(self.home)                                             # 一段脚本化的事故会话
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(State(self.home)))
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.httpd.server_address[1]
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        super().tearDown()
+
+    def get(self, path: str, host: str | None = None) -> tuple[int, bytes, dict]:
+        url = f"http://127.0.0.1:{self.port}{path}"
+        req = urllib.request.Request(url, headers={"Host": host} if host else {})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.read(), dict(resp.headers)
+        except urllib.error.HTTPError as err:
+            return err.code, err.read(), dict(err.headers)
+
+    def wait_until(self, path: str, check, timeout: float = 8.0) -> dict:
+        """像页面一样轮询，直到接口返回的数据满足条件（后台重载完成后，下一次轮询拿到的才是新数据）。"""
+        deadline = time.time() + timeout
+        data = {}
+        while time.time() < deadline:
+            status, body, _ = self.get(path)
+            data = json.loads(body)
+            if status == 200 and check(data):
+                return data
+            time.sleep(0.05)
+        self.fail(f"{path} 在 {timeout:g} 秒内没有更新到期望的状态：{str(data)[:200]}")
+
+    def test_overview(self):
+        status, body, _ = self.get("/api/overview")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["app"], "argus")
+        self.assertEqual(len(data["sessions"]), 2)                      # 主会话 + 子代理
+        main = next(s for s in data["sessions"] if not s["is_subagent"])
+        self.assertEqual(main["calls"], 20)
+        self.assertEqual(main["severities"]["critical"], 1)
+        self.assertEqual(data["integrity"]["ok"], True)
+        self.assertEqual(data["head_seq"], data["integrity"]["count"])
+
+    def test_session_detail(self):
+        _, body, _ = self.get("/api/overview")
+        sid = next(s["id"] for s in json.loads(body)["sessions"] if not s["is_subagent"])
+        status, body, _ = self.get(f"/api/session?id={sid}")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(len(data["timeline"]), 20)
+        self.assertEqual([t["calls"] for t in data["turns"]], [15, 5])
+        self.assertTrue(any("自述" in line for line in data["header"]))
+        self.assertTrue(any(f["rule"] == "delete.outside" for f in data["findings"]))
+
+    def test_unknown_session_is_404(self):
+        status, body, _ = self.get("/api/session?id=nope")
+        self.assertEqual(status, 404)
+        self.assertIn("error", json.loads(body))
+
+    def test_reload_runs_in_the_background_once_a_snapshot_exists(self):
+        """重载要重读宿主的记录库（一两秒到几秒）。有快照之后请求不再自己扛重载：发现日志变了就交给后台线程，
+        自己用上一份快照立刻应答——点会话不会再卡在重载上。"""
+        _, body, _ = self.get("/api/overview")
+        before = json.loads(body)["head_seq"]
+        gate, slow = threading.Event(), {"on": True}
+        real = dashboard.from_records
+
+        def drowsy(records):
+            if slow["on"]:
+                gate.wait(timeout=10)                   # 把这次重载卡住，直到测试放行
+            return real(records)
+
+        sid = next(s["id"] for s in json.loads(body)["sessions"] if not s["is_subagent"])
+        AuditLog(self.home).append(rec(900, "UserPromptSubmit", prompt="又来了一条", session="sess_late"))
+        with mock.patch.object(dashboard, "from_records", drowsy):
+            started = time.perf_counter()
+            status, body, _ = self.get("/api/overview")              # 发现日志变了的这个请求：不等重载
+            waited = time.perf_counter() - started
+            started = time.perf_counter()
+            clicked, _, _ = self.get(f"/api/session?id={sid}")        # 紧接着点一个会话：也不等
+            self.assertEqual(clicked, 200)
+            clicked_for = time.perf_counter() - started
+            gate.set()
+            slow["on"] = False
+        self.assertLess(waited, 1.0)                    # 没有排在重载后面
+        self.assertLess(clicked_for, 1.0)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["head_seq"], before)       # 用的是上一份快照
+        after = self.wait_until("/api/overview", lambda d: d["head_seq"] > before)
+        self.assertEqual(after["head_seq"], before + 1)              # 后台重载完成后，下一次轮询拿到的是新数据
+        self.assertIn("sess_late", [s["id"] for s in after["sessions"]])
+
+    def test_a_failed_reload_keeps_serving_the_previous_snapshot_and_is_retried(self):
+        _, body, _ = self.get("/api/overview")
+        before = json.loads(body)["head_seq"]
+        AuditLog(self.home).append(rec(900, "UserPromptSubmit", prompt="再来一条", session="sess_late"))
+
+        def broken(records):
+            raise OSError("disk gone")
+
+        with mock.patch.object(dashboard, "from_records", broken), mock.patch.object(dashboard, "RELOAD_RETRY", 0.2), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.get("/api/overview")                                  # 叫醒后台重载（它会失败）
+            time.sleep(0.5)
+            status, body, _ = self.get("/api/overview")               # 重载失败之后：页面照常打开
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["head_seq"], before)    # 留着上一份快照继续应答
+            self.assertIn("disk gone", err.getvalue())
+        after = self.wait_until("/api/overview", lambda d: d["head_seq"] > before)
+        self.assertEqual(after["head_seq"], before + 1)               # 过一会儿会自己再试，试成了就换上新快照
+
+    def test_events_after_seq(self):
+        _, body, _ = self.get("/api/events?after=0&limit=5")
+        data = json.loads(body)
+        self.assertEqual([e["seq"] for e in data["events"]], [1, 2, 3, 4, 5])
+        self.assertEqual(data["head_seq"], 53)
+        self.assertTrue(all("time" in e and "kind" in e for e in data["events"]))
+        risky = [e for e in json.loads(self.get("/api/events?after=0&limit=1000")[1])["events"] if e["severity"] == "critical"]
+        self.assertTrue(risky and risky[0]["titles"])                   # 实时流里逐条带即时判定
+
+    def test_live_pickup_of_new_events(self):
+        before = json.loads(self.get("/api/overview")[1])["head_seq"]
+        from argus import hookrunner
+        payload = {"hook_event_name": "PreToolUse", "session_id": "sess_live", "tool_name": "Bash", "tool_input": {"command": "rm -rf /"},
+                   "cwd": "C:/x", "permission_mode": "yolo", "tool_use_id": "c1"}
+        hookrunner.run(json.dumps(payload).encode("utf-8"), data_dir=self.home, alerts=False)
+        after = self.wait_until("/api/overview", lambda d: d["head_seq"] > before)   # 新事件由后台重载带进来
+        self.assertEqual(after["head_seq"], before + 1)
+        self.assertIn("sess_live", [s["id"] for s in after["sessions"]])
+        events = json.loads(self.get(f"/api/events?after={before}")[1])["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["severity"], "critical")
+
+    def test_export(self):
+        sid = next(s["id"] for s in json.loads(self.get("/api/overview")[1])["sessions"] if not s["is_subagent"])
+        status, body, headers = self.get(f"/api/export?id={sid}&format=md")
+        self.assertEqual(status, 200)
+        self.assertIn("attachment", headers["Content-Disposition"])
+        self.assertTrue(body.decode("utf-8").startswith("# Argus 审计报告"))
+        status, body, headers = self.get(f"/api/export?id={sid}&format=json")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(json.loads(body)["findings"]), 22)
+
+    def test_coverage_endpoint(self):
+        status, body, _ = self.get("/api/coverage")
+        self.assertEqual(status, 200)
+        self.assertIn("sessions", json.loads(body))
+
+
+    # ---- 安全边界 ----
+    def test_only_loopback_with_matching_host_is_served(self):
+        status, _, _ = self.get("/api/overview", host=f"evil.example:{self.port}")   # DNS 重绑定
+        self.assertEqual(status, 403)
+        status, _, _ = self.get("/api/overview", host=f"localhost:{self.port}")
+        self.assertEqual(status, 200)
+
+    def test_static_allowlist(self):
+        for path, ctype in (("/", "text/html"), ("/app.js", "text/javascript"), ("/views.js", "text/javascript"), ("/style.css", "text/css")):
+            with self.subTest(path=path):
+                status, body, headers = self.get(path)
+                self.assertEqual(status, 200)
+                self.assertTrue(headers["Content-Type"].startswith(ctype))
+                self.assertTrue(body)
+        for path in ("/../argus/store.py", "/argus/store.py", "/web/index.html", "/api/../../argus/config.json", "/.argus/config.json"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path)[0], 404)
+
+    def test_security_headers(self):
+        _, _, headers = self.get("/")
+        self.assertEqual(headers["Content-Security-Policy"], CSP)
+        self.assertIn("script-src 'self'", CSP)                          # 不允许内联脚本：数据无法变成代码
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertNotIn("Access-Control-Allow-Origin", headers)         # 其它网站的页面读不到这些数据
+
+    def test_page_assets_render_text_only(self):
+        _, appjs, _ = self.get("/app.js")
+        _, views, _ = self.get("/views.js")
+        for name, script in (("app.js", appjs), ("views.js", views)):
+            with self.subTest(name=name):
+                text = script.decode("utf-8")
+                self.assertNotIn("innerHTML", text)
+                self.assertNotIn("insertAdjacentHTML", text)
+                self.assertNotIn("document.write", text)
+                self.assertNotIn("eval(", text)
+
+
+    # ---- 已在运行 / 端口冲突 ----
+    def test_a_running_dashboard_is_reused_only_for_the_same_data(self):
+        from argus import dashboard
+        running = f"http://127.0.0.1:{self.port}/"
+        self.assertEqual(dashboard._already_running(self.port, self.home), running)
+        self.assertEqual(dashboard._already_running(self.port), running)
+        other = self.home / "another-dataset"
+        self.assertIsNone(dashboard._already_running(self.port, other))    # 别人在看的是另一份日志：不能冒充它
+        self.assertIsNone(dashboard._already_running(self.port + 1, self.home))   # 这个端口上没有服务
+
+    def test_serve_reuses_the_running_instance_instead_of_starting_a_second(self):
+        from argus import dashboard
+        with mock.patch.object(dashboard.webbrowser, "open") as opened, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(dashboard.serve(port=self.port, data_dir=self.home, open_browser=True), 0)
+        opened.assert_called_once_with(f"http://127.0.0.1:{self.port}/")
+
+    def test_a_taken_port_falls_back_to_a_free_one(self):
+        from argus import dashboard
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            httpd = dashboard._listen(self.port, dashboard.State(self.home / "another-dataset"))
+        self.addCleanup(httpd.server_close)
+        self.assertNotEqual(httpd.server_address[1], self.port)
+        self.assertIn("已被占用", out.getvalue())
+        free = dashboard._listen(0, dashboard.State(self.home))
+        self.addCleanup(free.server_close)
+        self.assertGreater(free.server_address[1], 0)
+
+
+if __name__ == "__main__":
+    sys.exit(unittest.main())

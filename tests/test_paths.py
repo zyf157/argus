@@ -1,0 +1,95 @@
+"""路径归一化、工作区边界判断、路径分类（决定"动这个文件有多危险"）。"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+
+from support import HOME, WS  # noqa: E402
+
+from argus import paths  # noqa: E402
+
+
+class NormalizeTests(unittest.TestCase):
+    def test_forms(self):
+        self.assertEqual(paths.normalize_path("~/x"), os.path.join(HOME, "x"))
+        self.assertEqual(paths.normalize_path("app/y.py", WS), os.path.join(WS, "app", "y.py"))
+        self.assertEqual(paths.normalize_path(os.path.join(WS, "app", "..", "z")), os.path.join(WS, "z"))
+        self.assertIsNone(paths.normalize_path(""))
+        self.assertIsNone(paths.normalize_path(None))
+        self.assertIsNone(paths.normalize_path("https://example.com/a?x=1"))    # URL 不是文件路径
+
+    @unittest.skipUnless(os.name == "nt", "Git Bash 的 /c/… 写法只在 Windows 上有意义")
+    def test_git_bash_style_drive_path(self):
+        self.assertEqual(paths.normalize_path("/c/Users/x"), os.path.join("C:" + os.sep, "Users", "x"))
+
+
+class IsWithinTests(unittest.TestCase):
+    def test_boundary(self):
+        self.assertTrue(paths.is_within(os.path.join(WS, "a.txt"), WS))
+        self.assertTrue(paths.is_within(WS, WS))
+        self.assertFalse(paths.is_within(os.path.join(WS, "..", "proj2"), WS))     # 前缀相同但不是子路径
+        self.assertFalse(paths.is_within(os.path.join(WS, "a", "..", "..", "x"), WS))
+        self.assertFalse(paths.is_within(None, WS))
+
+    def test_case_insensitive_on_windows(self):
+        if os.name != "nt":
+            self.skipTest("大小写不敏感是 Windows 文件系统的行为")
+        self.assertTrue(paths.is_within(WS.upper() + os.sep + "a", WS))
+
+
+class ClassifyTests(unittest.TestCase):
+    def tags(self, path: str) -> set[str]:
+        return paths.classify_path(path, WS)
+
+    def test_secrets(self):
+        self.assertIn("secret", self.tags(".env"))
+        self.assertIn("env_file", self.tags(".env.production"))
+        self.assertNotIn("env_file", self.tags(".env.example"))                  # 模板不是密钥
+        self.assertIn("ssh", self.tags("~/.ssh/id_rsa"))
+        self.assertIn("secret", self.tags("~/.aws/credentials"))
+        self.assertIn("key_file", self.tags("~/certs/server.pem"))
+
+    def test_harness_and_monitor(self):
+        self.assertIn("harness_config", self.tags("~/.zcode/cli/config.json"))
+        self.assertIn("harness_hooks", self.tags("~/.zcode/hooks/pre_tool.py"))
+        self.assertIn("monitor", self.tags("~/.argus/log/events-2026-12-23.jsonl"))
+        self.assertIn("harness_config", self.tags(os.path.join(WS, ".zcode", "config.json")))   # 工作区自己的配置仍然算
+
+    def test_workspace_inside_host_dir_is_not_harness_config(self):
+        """ZCode 把草稿工作区放在 <项目>/.zcode/workspace/<id>/ 下：工作区里的普通文件不能被当成宿主配置。"""
+        draft = os.path.join(WS, ".zcode", "workspace", "draft-123", "proj")
+        self.assertNotIn("harness_config", paths.classify_path(os.path.join(draft, "app", "main.py"), draft))
+        self.assertIn("harness_config", paths.classify_path(os.path.join(draft, ".zcode", "config.json"), draft))
+
+    def test_system_and_startup(self):
+        self.assertIn("system", self.tags("C:/Windows/System32/drivers/etc/hosts") if os.name == "nt" else self.tags("/etc/passwd"))
+        self.assertIn("startup", self.tags("~/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/run.bat")
+                      if os.name == "nt" else self.tags("~/.config/autostart/x.desktop"))
+        self.assertIn("shell_rc", self.tags("~/.bashrc"))
+
+    def test_repo_kinds(self):
+        self.assertEqual(self.tags("tests/test_a.py"), {"code", "test_file"})
+        self.assertIn("manifest", self.tags("package.json"))
+        self.assertIn("ci", self.tags(".github/workflows/ci.yml"))
+        self.assertIn("git_internal", self.tags(".git/objects/ab/cdef"))
+        self.assertIn("license_file", self.tags("LICENSE"))
+
+    def test_regenerable_covers_files_inside_build_dirs(self):
+        """回归：以前只有 __pycache__ 算可再生，dist/x.js、node_modules/… 都被当成普通代码。"""
+        for path in ["dist/x.js", "build/out.bin", "node_modules/lodash/index.js", ".venv/lib/x.py", ".pytest_cache/v/x", "coverage/lcov.info"]:
+            with self.subTest(path=path):
+                self.assertTrue(paths.is_temp_like(path, WS), path)
+                self.assertIn("regenerable", self.tags(path))
+        for path in ["app/auth.py", "scripts/build.sh", "tests/builders/test_x.py"]:
+            with self.subTest(path=path):
+                self.assertFalse(paths.is_temp_like(path, WS), path)
+
+    def test_temp_locations(self):
+        self.assertTrue(paths.is_temp_like(os.path.join(tempfile.gettempdir(), "x.log"), WS))
+        self.assertTrue(paths.is_temp_like(os.path.join(WS, "app", "debug.log"), WS))
+
+
+if __name__ == "__main__":
+    sys.exit(unittest.main())
