@@ -13,7 +13,7 @@ from unittest import mock
 
 from support import TempHome  # noqa: E402
 
-from argus import cli, config, dashboard, install, setup  # noqa: E402
+from argus import cli, config, dashboard, demo, install, setup  # noqa: E402
 
 ENV_VARS = ("ZCODE_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "WORKBUDDY_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "CODEBUDDY_CONFIG_DIR", "QODER_CONFIG_DIR")
 
@@ -180,6 +180,47 @@ class StartCommandLineTests(Sandbox):
         self.assertEqual(serve.call_count, 0)                                       # 接入出了错就把话说完，不急着开界面
         self.assertIn("接入失败：nope", out)
 
+    def test_nothing_to_watch_means_no_empty_dashboard(self):
+        """没有能监视的智能体、日志也是空的：打开界面只会看到一个空页面。把接下来该做什么说清楚，不开界面。"""
+        for name in (".zcode", ".claude", ".qwenworkcn", ".trae-cn"):
+            shutil.rmtree(self.home / name)
+        with mock.patch.object(dashboard, "serve", return_value=0) as serve:
+            code, out = self.run_cli("start")
+        self.assertEqual((code, serve.call_count), (0, 0))
+        self.assertIn("现在没有 Argus 能监视的 AI 智能体", out)
+        self.assertIn("装一个能接入的 AI 智能体", out)
+        self.assertIn("demo --dashboard", out)
+        self.assertIn("现在没有智能体在被监视", out)
+
+    def test_only_agents_argus_cannot_watch_means_no_empty_dashboard(self):
+        """装了智能体，但都是 Argus 监视不了的（没有 hook，也读不到记录）：同样不开空界面，并说明是哪一个、为什么。"""
+        for name in (".zcode", ".claude", ".qwenworkcn"):
+            shutil.rmtree(self.home / name)
+        with mock.patch.object(dashboard, "serve", return_value=0) as serve:
+            code, out = self.run_cli("start")
+        self.assertEqual((code, serve.call_count), (0, 0))                     # 只剩 Trae：监视不了
+        self.assertIn("Trae 现在 Argus 还监视不了", out)
+        self.assertIn("装一个能接入的 AI 智能体", out)
+
+    def test_detect_only_on_a_machine_where_nothing_is_connected_yet(self):
+        for name in (".qwenworkcn", ".trae-cn"):
+            shutil.rmtree(self.home / name)
+        with mock.patch.object(dashboard, "serve", return_value=0) as serve:
+            code, out = self.run_cli("start", "--no-install")
+        self.assertEqual((code, serve.call_count), (0, 0))                     # 能接入，但这次只检测：还没有东西被监视
+        self.assertIn("现在没有智能体在被监视", out)
+        self.assertIn("Claude Code 可以接入：python -m argus start", out)
+
+    def test_an_earlier_log_still_opens_the_dashboard(self):
+        """现在没有智能体在被监视，但以前记过：照常打开界面看历史。"""
+        for name in (".zcode", ".claude", ".qwenworkcn", ".trae-cn"):
+            shutil.rmtree(self.home / name)
+        demo.run(self.home)                                                     # 日志里有记录
+        with mock.patch.object(dashboard, "serve", return_value=0) as serve:
+            code, _ = self.run_cli("start")
+        self.assertEqual(code, 0)
+        serve.assert_called_once_with(port=None, open_browser=True)
+
     def test_uninstalling_remembers_not_to_connect_it_again_and_install_forgets(self):
         self.run_cli("start", "--no-dashboard")
         code, out = self.run_cli("uninstall", "--harness", "claude")
@@ -212,9 +253,15 @@ class StartCommandLineTests(Sandbox):
         self.assertEqual(code, 1)
         self.assertIn("出错了：boom", err.getvalue())
         self.assertEqual(ask.call_count, 1)
-        with mock.patch.object(setup, "go", side_effect=RuntimeError("boom")):      # 带参数运行：照常抛出，方便排查
+        with mock.patch.object(setup, "go", side_effect=RuntimeError("boom")), contextlib.redirect_stderr(err):   # 带参数运行：一句话，详细写进 logs/
+            code, _ = self.run_cli("start")
+        self.assertEqual((code, err.getvalue().count("出错了：boom")), (1, 2))
+        logs = list((self.home / "logs").glob("error-*.log"))
+        self.assertEqual(len(logs), 2)                                          # 上面双击那次也留了一份
+        self.assertIn("RuntimeError: boom", logs[0].read_text(encoding="utf-8"))
+        with mock.patch.object(setup, "go", side_effect=RuntimeError("boom")):      # --debug：原样抛出
             with self.assertRaises(RuntimeError):
-                self.run_cli("start")
+                self.run_cli("start", "--debug")
         with mock.patch.object(sys, "stdin") as stdin, mock.patch("builtins.input") as ask:   # 不是双击（管道里）：不用等人按键
             stdin.isatty.return_value = False
             with mock.patch.object(setup, "go", side_effect=RuntimeError("boom")), contextlib.redirect_stderr(io.StringIO()):

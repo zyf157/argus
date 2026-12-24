@@ -1,4 +1,4 @@
-"""桌面通知（尽力而为）：Windows 弹 toast，失败则响一声；其他平台尝试 notify-send / 终端响铃。
+"""桌面通知（尽力而为）：Windows 弹 toast；macOS 走通知中心（osascript）；Linux 尝试 notify-send。都不行就响一声。
 
 通知失败永远不影响调用方。
 """
@@ -39,6 +39,8 @@ def send(title: str, body: str, mode: str = "auto") -> bool:
 
 
 def _toast(title: str, body: str) -> bool:
+    if sys.platform == "darwin":
+        return _mac_notify(title, body)
     if not sys.platform.startswith("win"):
         return _linux_notify(title, body)
     exe = shutil.which("powershell") or os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
@@ -52,6 +54,22 @@ def _toast(title: str, body: str) -> bool:
         subprocess.Popen([exe, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError:
+        return False
+    return True
+
+
+_MAC_SCRIPT = "on run argv\n  display notification (item 2 of argv) with title (item 1 of argv)\nend run"
+
+
+def _mac_notify(title: str, body: str) -> bool:
+    """macOS：通知中心里的一条横幅（osascript 的 display notification）。"""
+    exe = shutil.which("osascript")
+    if not exe:
+        return False
+    try:
+        subprocess.Popen([exe, "-e", _MAC_SCRIPT, title[:120], body[:300]],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
         return False
     return True

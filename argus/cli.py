@@ -1,26 +1,33 @@
 """命令行入口：python -m argus <command>（或用项目根目录的 argus / argus.cmd 启动器）。
 
 不带任何参数（双击打包好的程序）= 一键开始：检测本机的智能体 → 接入 → 打开界面。
+任何命令出错都只打印一句"出错了：…"，详细的报错写进数据目录的 logs/；想看完整的调用过程加 --debug。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
 import tempfile
 import time
+import traceback
+from datetime import datetime
 from pathlib import Path
 
 from argus import __version__, analyze, config, coverage, demo, doctor, hookrunner, install, marks, paths, titles
+from argus import alerts as alert_mod
 from argus import report as rpt
 from argus.claims import VERDICT_LABEL
 from argus.classify import tool_action
 from argus.rules.base import esc
-from argus.store import AuditLog
+from argus.store import AuditLog, now_iso
 
 _REF_ID = re.compile(r"F-\d+", re.I)          # 发现的编号；对不上它才按会话名找
+_SEV_MIN = {"low": 1, "medium": 4, "high": 10, "critical": 25}      # --min-severity：这个等级及以上的会话
+_LOGS_KEPT = 20                              # 数据目录里最多留多少份出错记录
 
 def _integrity(data_dir) -> str:
     v = AuditLog(data_dir).verify()
@@ -50,28 +57,112 @@ def _pick_session(sessions, key: str | None) -> str | None:
     return titled[0] if len(titled) == 1 else None
 
 
+def _when(text: str) -> datetime:
+    """--since / --until 的时间：2026-01-02、2026-01-02 15:30 或 2026-01-02T15:30:00，按本机时区算。看不懂就抛 ValueError。"""
+    try:
+        return datetime.fromisoformat(text.strip().replace("T", " ")).astimezone()
+    except ValueError:
+        raise ValueError(f"看不懂时间“{text}”：请写成 2026-01-02 或 2026-01-02 15:30") from None
+
+
 def cmd_list(args) -> int:
     sessions = analyze.load_sessions(args.data_dir, hostlogs=not args.hook_only)
     total = len(sessions)
+    notes = []                                             # 用了哪些筛选，打印在开头
     if args.search:
         sessions = {sid: s for sid, s in sessions.items() if titles.matches(s, args.search)}
+        notes.append(f"搜索“{args.search}”")
+    if args.harness:
+        low = args.harness.strip().lower()
+        sessions = {sid: s for sid, s in sessions.items() if (s.harness or "").lower() == low}
+        notes.append(f"来源 {args.harness}")
+    if args.workspace:
+        low = args.workspace.strip().lower()
+        sessions = {sid: s for sid, s in sessions.items() if low in (s.workspace or "").lower()}
+        notes.append(f"工作区包含“{args.workspace}”")
+    try:
+        since = _when(args.since) if args.since else None
+        until = _when(args.until) if args.until else None
+    except ValueError as exc:
+        print(exc)
+        return 2
+    if since:
+        sessions = {sid: s for sid, s in sessions.items() if s.end >= since}       # 那之后还有活动的会话
+        notes.append(f"{since:%Y-%m-%d %H:%M} 之后")
+    if until:
+        sessions = {sid: s for sid, s in sessions.items() if s.start <= until}      # 那之前就开始了的会话
+        notes.append(f"{until:%Y-%m-%d %H:%M} 之前")
     rows = [analyze.session_summary(sid, a) for sid, a in analyze.with_marks(analyze.analyze_all(sessions), args.data_dir).items()]
+    if args.min_severity:                                  # 分析完才能按等级筛：等级是算出来的
+        rows = [r for r in rows if _SEV_MIN.get(r["max_severity"], 0) >= _SEV_MIN[args.min_severity]]
+        notes.append(f"等级 {rpt.SEV_LABEL[args.min_severity]}及以上")
+    rows.sort(key=lambda r: (r["end"], r["start"]), reverse=True)                     # 最近有活动的排前面
+    shown = rows[:args.limit] if args.limit else rows
+    if args.limit:
+        notes.append(f"只看前 {args.limit} 个")
+    if args.json:
+        print(json.dumps({"app": "argus", "version": __version__, "generated_at": now_iso(),
+                          "data_dir": str(args.data_dir or paths.data_dir()), "total": total, "matched": len(rows),
+                          "filters": {k: v for k, v in (("search", args.search), ("harness", args.harness), ("workspace", args.workspace),
+                                                       ("since", args.since), ("until", args.until), ("min_severity", args.min_severity),
+                                                       ("limit", args.limit)) if v},
+                          "sessions": shown, "integrity": AuditLog(args.data_dir).verify().as_dict()}, ensure_ascii=False, indent=2))
+        return 0
     hooked = sum(1 for s in sessions.values() if not s.imported)
     imported = len(sessions) - hooked
     print(f"Argus {__version__} · 数据目录 {args.data_dir or paths.data_dir()} · "
           f"{hooked} 个会话（hook 独立采集）" + (f" + {imported} 个会话（宿主本地记录）" if imported else ""))
-    if args.search:
-        print(f"搜索    “{args.search}” → 匹配 {len(sessions)} / {total} 个会话")
+    if notes:
+        shown_n = f"，显示 {len(shown)} 个" if args.limit and len(shown) < len(rows) else ""
+        print(f"筛选    {' · '.join(notes)} → {len(rows)} / {total} 个会话{shown_n}")
     print(_integrity(args.data_dir))
     print()
-    if rows:
-        print(rpt.render_sessions(rows))
+    if shown:
+        print(rpt.render_sessions(shown))
         print("\n名称    智能体里的任务名称；智能体没有命名的会话显示首条指令。\n"
-              "搜索    按名称 / 会话 ID / 工作区 / 指令搜索：argus list --search 关键词（多个关键词用空格隔开）")
-    elif args.search and total:
-        print(f"没有名称、ID、工作区或指令里包含“{args.search}”的会话。")
+              "筛选    按名称 / 会话 ID / 工作区 / 指令搜索：--search 关键词（多个关键词用空格隔开）；按时间：--since / --until；\n"
+              "        按来源：--harness zcode；按工作区：--workspace 关键词；按等级：--min-severity high；给程序读：--json")
+    elif notes and total:
+        if args.search and len(notes) == 1:                 # 只用了搜索：说清楚搜的是哪些地方
+            print(f"没有名称、ID、工作区或指令里包含“{args.search}”的会话。")
+        else:
+            print(f"没有符合这些条件的会话：{'；'.join(notes)}。")
     else:
         print("日志里还没有会话。运行 argus agents 看本机的智能体怎么接入。")
+    return 0
+
+
+def cmd_alerts(args) -> int:
+    """列出回合结束时发过的提醒（数据目录里的 alerts.jsonl），新的在前。"""
+    path = (Path(args.data_dir) if args.data_dir else paths.data_dir()) / "alerts.jsonl"
+    rows = list(reversed(alert_mod.load_alerts(args.limit, args.data_dir)))     # 文件里旧的在前：倒过来
+    if args.session:
+        _, sid = _find_session(args, args.session)
+        if sid is None:
+            return 1
+        rows = [r for r in rows if r.get("session") == sid]
+    if args.json:
+        print(json.dumps({"path": str(path), "count": len(rows), "alerts": rows}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"回合结束提醒  {path}")
+    if not rows:
+        print("还没有提醒。AI 每做完一轮，有需要你看的问题时 Argus 会发一条（开关：argus config alerts true|false）。")
+        return 0
+    missing = [r for r in rows if not r.get("title")]
+    if missing:                                            # 旧版本的提醒没记会话名称：从日志里补
+        names = {sid: s.title for sid, s in analyze.load_sessions(args.data_dir, hostlogs=not args.hook_only).items()}
+    else:
+        names = {}
+    for r in rows:
+        name = r.get("title") or names.get(r.get("session")) or ""
+        sev = rpt.SEV_LABEL.get(r.get("severity"), "－")
+        print(f" {str(r.get('ts') or '')[:16].replace('T', ' ')}  {rpt.pad(analyze.short_id(str(r.get('session', ''))), 14)} "
+              f"[{rpt.pad(sev, 4)}] {r.get('headline') or '本回合有需要你看的地方'}" + (f"  · {rpt.clip(name, 30)}" if name else ""))
+        items = r.get("items") or []
+        for line in items if args.all else items[:3]:
+            print(f"        · {line}")
+        if not args.all and len(items) > 3:
+            print(f"        …另有 {len(items) - 3} 条（argus alerts --all 看全部）")
     return 0
 
 
@@ -271,12 +362,37 @@ def cmd_start(args) -> int:
     from argus import dashboard, setup
 
     outcome = setup.go(connect=not args.no_install)
-    print(setup.render(outcome, dashboard=not args.no_dashboard))
+    live = setup.live(outcome)
+    # 这台机器上没有能监视的智能体、日志里也没有记录：打开界面只会看到一个空页面。把接下来该做什么说清楚，不开界面
+    empty = not live and not analyze.load_sessions(None, hostlogs=True)
+    print(setup.render(outcome, dashboard=not args.no_dashboard and not empty))
     if outcome["failed"]:
         return 1
     if args.no_dashboard:
         return 0
+    if empty:
+        print("\n现在没有 Argus 能监视的 AI 智能体，日志里也还没有记录，所以没有打开界面。")
+        print(setup.guidance(outcome["steps"]))
+        return 0
     return dashboard.serve(port=args.port, open_browser=not args.no_browser)
+
+
+def crash_log(exc: BaseException, argv: list[str]) -> Path | None:
+    """出错的详细信息（命令、环境、完整的调用过程）写进数据目录的 logs/：屏幕上只留一句话，排查靠这里。
+    写不进去（数据目录不可写）就返回 None，不能因为记日志再出一次错。"""
+    try:
+        folder = paths.data_dir() / "logs"
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in sorted(folder.glob("error-*.log"))[:-(_LOGS_KEPT - 1)]:
+            old.unlink()
+        path = folder / f"error-{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}.log"      # 带微秒：同一秒里出错两次也不会互相覆盖
+        body = [f"Argus {__version__}", f"时间    {datetime.now().isoformat(timespec='seconds')}",
+                f"系统    {sys.platform} · Python {sys.version.split()[0]}", f"命令    argus {' '.join(argv)}", "",
+                "".join(traceback.format_exception(exc))]
+        path.write_text("\n".join(body), encoding="utf-8")
+        return path
+    except OSError:
+        return None
 
 
 def _set_skip(host_id: str, added: bool) -> None:
@@ -370,10 +486,16 @@ def cmd_config(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="argus", description="Argus —— AI 智能体行为审计与风险监视器：独立记录、风险分析、自述核对")
     p.add_argument("--version", action="version", version=f"argus {__version__}")
+    # --debug 写在子命令前后都行：argus --debug list / argus list --debug。默认值用 SUPPRESS：子命令解析时不会把它重置成 False
+    p.add_argument("--debug", action="store_true", default=argparse.SUPPRESS,
+                   help="出错时打印完整的调用过程（默认只打印一句话，详细的写进数据目录的 logs/）")
+    debug = argparse.ArgumentParser(add_help=False)
+    debug.add_argument("--debug", action="store_true", default=argparse.SUPPRESS,
+                       help="出错时打印完整的调用过程（默认只打印一句话，详细的写进数据目录的 logs/）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name: str, fn, help: str, *, data_dir: bool = True) -> argparse.ArgumentParser:
-        sp = sub.add_parser(name, help=help)
+        sp = sub.add_parser(name, help=help, parents=[debug])
         if data_dir:
             sp.add_argument("--data-dir", help="数据目录（默认 ~/.argus）")
         sp.set_defaults(fn=fn)
@@ -388,6 +510,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("list", cmd_list, "列出被监视的会话")
     sp.add_argument("--hook-only", action="store_true", help="只看 hook 独立采集的会话，不并入宿主本地记录")
     sp.add_argument("--search", help="按名称 / 会话 ID / 工作区 / 指令搜索（多个关键词用空格隔开）")
+    sp.add_argument("--since", help="只看这个时间之后还有活动的会话：2026-01-02 或 2026-01-02 15:30")
+    sp.add_argument("--until", help="只看这个时间之前就开始了的会话")
+    sp.add_argument("--harness", help="只看某个来源的会话（zcode、claude、qwenwork……见 argus agents）")
+    sp.add_argument("--workspace", help="只看工作区路径里包含这段文字的会话")
+    sp.add_argument("--min-severity", choices=tuple(_SEV_MIN), help="只看最严重的问题达到这个等级的会话")
+    sp.add_argument("--limit", type=int, help="只列最近有活动的前 N 个")
+    sp.add_argument("--json", action="store_true", help="输出 JSON（给脚本读），不输出表格")
+    sp = add("alerts", cmd_alerts, "列出 AI 每做完一轮时 Argus 发过的提醒")
+    sp.add_argument("session", nargs="?", help="只看这个会话（名称或 ID）；默认全部")
+    sp.add_argument("--limit", type=int, default=20, help="最多列多少条，新的在前（默认 20）")
+    sp.add_argument("--all", action="store_true", help="每条提醒下面的明细全部列出（默认每条最多 3 行）")
+    sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp = add("report", cmd_report, "输出某个会话的审计报告")
     sp.add_argument("session", nargs="?", help="会话名称（智能体里的任务名称）或会话 ID（可只给前缀）；默认最近的主会话")
     sp.add_argument("--all", action="store_true", help="显示全部发现与全部操作")
@@ -457,9 +592,13 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        if not bare:
+        if getattr(args, "debug", False):                  # 排查问题时要看完整的调用过程
             raise
-        print(f"\n出错了：{exc}", file=sys.stderr)
+        log = crash_log(exc, argv)
+        shown = " ".join(argv[:1]) or "start"
+        print(f"{'\n' if bare else ''}出错了：{exc}", file=sys.stderr)
+        print("详细的报错" + (f"写在 {log}" if log else "没能写进数据目录（它可能不可写）")
+              + f"。想看完整的调用过程：argus --debug {shown}", file=sys.stderr)
         code = 1
     if bare and code and sys.stdin.isatty():               # 双击启动的窗口出错后一闪就没了：留着让人看清
         input("\n按回车键关闭…")

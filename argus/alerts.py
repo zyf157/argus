@@ -50,6 +50,7 @@ def on_turn_end(record: dict, log: AuditLog, cfg: dict | None = None) -> dict | 
         "headline": f"本回合有 {len(findings)} 个风险点、{len(claims)} 处总结与日志不符"
                     + (f"、{len(goals)} 条要求没达成" if goals else ""),
         "items": lines, "mode": session.last_mode,
+        "title": session.title,          # 会话名称：argus alerts 列出来时不用再把整本日志读一遍
     }
     _append(paths.data_dir() / "alerts.jsonl", alert)
     try:

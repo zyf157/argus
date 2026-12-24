@@ -296,7 +296,7 @@ class CliTests(TempHome):
         self.assertIn("整理 old 目录并删除临时文件", out)
         self.assertIn("1a2b3c4d", out)
         code, out = run_cli("list", "--hook-only", "--search", "示例")
-        self.assertEqual((code, "匹配 1 / 2 个会话" in out, "整理 old" in out), (0, True, False))
+        self.assertEqual((code, "搜索“示例” → 1 / 2 个会话" in out, "整理 old" in out), (0, True, False))
         code, out = run_cli("list", "--hook-only", "--search", "zzz-不存在")
         self.assertEqual(code, 0)
         self.assertIn("没有名称、ID、工作区或指令里包含“zzz-不存在”的会话", out)

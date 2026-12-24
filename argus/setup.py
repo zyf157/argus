@@ -85,6 +85,35 @@ def _state(row: dict) -> str:
     return "暂未适配"
 
 
+def live(outcome: dict) -> list[dict]:
+    """这次之后真正在被监视的宿主：不用接入就能读记录的，已经接入好好的，或者这次接入成功的。
+    空列表 = 这台机器上现在没有任何东西被监视。"""
+    ok = {r["id"] for r in outcome["results"] if r["ok"]}
+    return [s for s in outcome["steps"] if s["installed"] and (
+        s["state"] == agents.RECORDS
+        or (s["state"] == agents.CONNECTED and s["action"] == KEEP)
+        or (s["action"] in (CONNECT, REPAIR) and s["id"] in ok))]
+
+
+def guidance(steps: list[dict]) -> str:
+    """现在什么都没在监视时，接下来可以做什么。"""
+    run = agents.launcher()
+    found = [s for s in steps if s["installed"]]
+    out = ["接下来可以："]
+    for s in found:
+        if s["action"] == SKIP:
+            out.append(f"  · {s['name']} 你卸载过。想重新接入：{run} install --harness {s['id']}")
+        elif s["state"] == agents.CONNECTABLE:
+            out.append(f"  · {s['name']} 可以接入：{run} start（或者 {run} install --harness {s['id']}）")
+        elif s["state"] in (agents.BLIND, agents.UNADAPTED):
+            out.append(f"  · {s['name']} 现在 Argus 还监视不了（{_state(s).split('：', 1)[-1]}），换一个能接入的智能体，或者等以后适配。")
+    if not any(s["action"] == SKIP or s["state"] == agents.CONNECTABLE for s in found):
+        out.append("  · 装一个能接入的 AI 智能体（ZCode、Claude Code、WorkBuddy、Codex、Copilot 等），装好后重新运行 Argus。")
+    out.append(f"  · 想先看看 Argus 长什么样：{run} demo --dashboard（回放一段演示会话，不动你自己的任何东西）。")
+    out.append("  · 装了哪些、各自能不能接入：argus agents；完整的接入说明见 README。")
+    return "\n".join(out)
+
+
 def render(outcome: dict, dashboard: bool = True) -> str:
     steps, results = outcome["steps"], outcome["results"]
     run = agents.launcher()
@@ -118,9 +147,12 @@ def render(outcome: dict, dashboard: bool = True) -> str:
     if outcome["connect"] and not todo:
         out.append("   没有需要接入的。")
 
-    out += ["", "③ 监视",
-            "   已经开始：智能体每次调用工具，Argus 就写一条记录，不需要界面开着。",
-            "   已经打开的智能体要重启（或新开会话），hook 才会加载。"]
+    out += ["", "③ 监视"]
+    if live(outcome):
+        out += ["   已经开始：智能体每次调用工具，Argus 就写一条记录，不需要界面开着。",
+                "   已经打开的智能体要重启（或新开会话），hook 才会加载。"]
+    else:
+        out.append("   现在没有智能体在被监视（见上面两步的结果）。")
     if dashboard:
         out.append("   关掉这个窗口只是关掉界面，不影响监视；想再看界面，再运行一次 Argus。")
     return "\n".join(out)
