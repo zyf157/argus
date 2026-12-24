@@ -14,8 +14,13 @@ import json
 import os
 import sys
 
-from argus import config, hosts, paths, store
+from argus import config, paths, store
 from argus.redact import Scrubber
+
+# hook 每个事件都会新起一个进程：这里只在用到时才导入 argus.hosts（它会带进 dataclasses / inspect 等一串模块，
+# 约占 hook 启动时间的六分之一）。注册时带 --harness / --event 的调用全程用不到它。
+_CORE_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure", "Stop")
+_EVENT_ALIASES: dict[str, str] | None = None
 
 # 各字段保留多少字符（超出部分只留长度与哈希）。命令与写入内容留长一些，
 # 因为"AI 到底写了什么"是版权/许可分析的证据。
@@ -39,6 +44,8 @@ _SHELL_TOOLS = {"Bash", "PowerShell", "bash", "shell", "exec_command", "shell_co
 
 
 def detect_harness(payload: dict, env: dict) -> str:
+    from argus import hosts
+
     return hosts.detect_harness(payload, env)
 
 
@@ -52,8 +59,21 @@ _CAMEL_TO_SNAKE = {
     "sessionId": "session_id", "hookEventName": "hook_event_name", "transcriptPath": "transcript_path",
     "agentType": "agent_type", "toolCallId": "tool_call_id", "permissionMode": "permission_mode",
 }
-# 小驼峰的事件名（Copilot 原生）→ Argus 统一用的名字
-_EVENT_ALIASES = {theirs: ours for h in hosts.HOSTS for ours, theirs in h.native_events}
+# 小驼峰的事件名（Copilot 原生）→ Argus 统一用的名字。表在 hosts 里，用到才去取
+def _event_aliases() -> dict[str, str]:
+    global _EVENT_ALIASES
+    if _EVENT_ALIASES is None:
+        from argus import hosts
+
+        _EVENT_ALIASES = {theirs: ours for h in hosts.HOSTS for ours, theirs in h.native_events}
+    return _EVENT_ALIASES
+
+
+def _event_name(name: str) -> str:
+    """宿主给的事件名 → Argus 统一用的事件名。"""
+    if name in _CORE_EVENTS:
+        return name
+    return _event_aliases().get(name, name) or "Unknown"
 
 
 def normalize(payload: dict, event: str | None = None) -> tuple[dict, str]:
@@ -63,7 +83,7 @@ def normalize(payload: dict, event: str | None = None) -> tuple[dict, str]:
         if camel in data and snake not in data:
             data[snake] = data[camel]
     name = event or str(data.get("hook_event_name") or data.get("event") or "")
-    event_name = _EVENT_ALIASES.get(name, name) or "Unknown"
+    event_name = _event_name(name)
     if "tool_name" not in data:
         for key in ("tool", "name"):
             if isinstance(data.get(key), str) and data[key]:

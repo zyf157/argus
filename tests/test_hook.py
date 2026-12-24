@@ -254,6 +254,52 @@ class RealHookSubprocessTests(TempHome):
         a = analyze.analyze_all(analyze.load_sessions(self.home))["sess_wb"]      # 同一套规则直接适用
         self.assertIn("vcs.force_push", {f.rule for f in a.findings})
 
+    def _loaded_modules(self, argv: list[str], body: dict) -> list[str]:
+        """在子进程里走程序入口（argus hook …）处理一个事件，返回这时已经导入的模块名。"""
+        code = ("import json, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import argus.entry\n"
+                "rc = argus.entry.main(json.loads(sys.argv[2]))\n"
+                "assert rc == 0\n"
+                "print(json.dumps(sorted(sys.modules)))\n")
+        env = dict(os.environ, ARGUS_HOME=str(self.home))
+        p = subprocess.run([sys.executable, "-I", "-c", code, str(ROOT), json.dumps(argv)],
+                           input=json.dumps(body).encode("utf-8"), capture_output=True, env=env, timeout=30, cwd=str(self.home))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout.decode("utf-8").splitlines()[-1])
+
+    def test_registered_hook_call_does_not_load_the_engine(self):
+        """宿主每触发一个事件就新起一个进程：注册时带了 --harness / --event 的调用不该为此导入整个分析引擎。"""
+        modules = self._loaded_modules(["hook", "--harness", "zcode", "--event", "PreToolUse", "--no-alerts"],
+                                       payload(inp={"command": "ls -la"}))
+        self.assertNotIn("argus.cli", modules)
+        self.assertNotIn("argus.hosts", modules)
+        self.assertNotIn("dataclasses", modules)
+        self.assertNotIn("shlex", modules)
+        records = AuditLog(self.home).read_all()
+        self.assertEqual((len(records), records[0]["event"], records[0]["harness"]), (1, "PreToolUse", "zcode"))
+
+    def test_hook_call_without_registered_arguments_looks_up_the_host_table(self):
+        body = {"sessionId": "sess_cp", "cwd": WS, "hookEventName": "preToolUse", "toolName": "Bash", "toolInput": {"command": "ls"}}
+        modules = self._loaded_modules(["hook"], body)
+        self.assertIn("argus.hosts", modules)            # 没带 --event：要到宿主表里查事件名的别名
+        self.assertNotIn("argus.cli", modules)
+        rec = AuditLog(self.home).read_all()[0]
+        self.assertEqual((rec["event"], rec["session"], rec["data"]["tool_name"]), ("PreToolUse", "sess_cp", "Bash"))
+
+
+class EventNameTests(unittest.TestCase):
+    def test_core_names_match_the_host_table_and_are_never_aliased(self):
+        from argus import hosts
+
+        self.assertEqual(hookrunner._CORE_EVENTS, hosts.CORE_EVENTS)
+        for host in hosts.HOSTS:
+            for ours, theirs in host.native_events:
+                self.assertNotIn(theirs, hookrunner._CORE_EVENTS)
+                self.assertEqual(hookrunner._event_name(theirs), ours)
+        self.assertEqual(hookrunner._event_name("SessionEnd"), "SessionEnd")      # 不在别名表里的名字原样保留
+        self.assertEqual(hookrunner._event_name(""), "Unknown")
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())

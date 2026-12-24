@@ -4,7 +4,7 @@
 """
 import sys
 
-from argus.cli import main
+from argus.entry import main
 
 if __name__ == "__main__":
     sys.exit(main())
