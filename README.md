@@ -41,7 +41,7 @@
 ## 快速开始
 
 需要 Python 3.10+，**没有任何第三方依赖**，所有数据只留在本机。
-不想装 Python 的话用打包好的程序（见[打包](#打包)）：**解压，双击 `argus.exe`，就这些**（详见[在另一台电脑上使用](#在另一台电脑上使用)）。
+目标电脑没装 Python 的话，用按[打包](#打包)一节自己打出来的程序：**解压，双击 `argus.exe`，就这些**（详见[在另一台电脑上使用](#在另一台电脑上使用)）。
 
 ```bash
 # 一步到位：检测本机的 AI 智能体 → 给能接入的注册 hook → 打开界面
@@ -223,6 +223,7 @@ Argus 可以打成**不依赖 Python 的单个程序目录**：
 
 ```bash
 bash packaging/build.sh          # Windows → dist/argus/argus.exe；macOS / Linux → dist/argus/argus
+python packaging/make_zip.py dist/argus dist/argus-0.4.1-windows-x64.zip   # 压成 zip：拷到别的电脑用的就是这个
 python packaging/smoke.py dist/argus/argus.exe     # 冒烟测试：在临时目录里跑一遍 hook / list / report / verify / 脱敏
 python packaging/portable_check.py dist/argus-0.4.1-windows-x64.zip   # 可移植性检查：模拟“拷到另一台电脑”之后的完整流程
 ```
@@ -234,12 +235,13 @@ python packaging/portable_check.py dist/argus-0.4.1-windows-x64.zip   # 可移�
 这三种情况，不碰本机真实的配置和日志。
 
 **PyInstaller 不能跨平台打包**：Windows 的包必须在 Windows 上构建，macOS 的包必须在 macOS 上构建。
-`packaging/release.yml` 是一份 GitHub Actions 配置，推一个 `v*` 标签或在网页上手动触发，会在 Windows 和 macOS（Apple 芯片）上
-各构建一份并做冒烟测试——**这份配置还没有完整跑过**。英特尔芯片的 Mac 需要在那台 Mac 上本地构建（GitHub 免费的 Intel 镜像已下线）。
+`.github/workflows/release.yml` 是一份 GitHub Actions 配置：推一个 `v*` 标签，或在仓库的 Actions 页面手动触发，会在 Windows 和
+macOS（Apple 芯片）上各跑一遍测试、构建一份并做冒烟测试，产物附在那次运行上（Fork 之后同样可用）——**这份配置还没有完整跑过**。
+英特尔芯片的 Mac 需要在那台 Mac 上本地构建（GitHub 免费的 Intel 镜像已下线）。
 
 ### 在另一台电脑上使用
 
-Windows 版只需要 `dist/argus-0.4.1-windows-x64.zip`（约 9.5 MB，解压后 20 MB），那台电脑**不需要装 Python**，要求 Windows 10 及以上、64 位。
+拷过去的就是[打包](#打包)一节里压出来的 zip（Windows 版 `argus-0.4.1-windows-x64.zip`，约 9.5 MB，解压后 20 MB），那台电脑**不需要装 Python**，要求 Windows 10 及以上、64 位。
 
 1. 把 zip 拷过去（U 盘、局域网、网盘都行），解压。不要放在智能体会去改动的项目目录里，也不要直接在 U 盘上运行——
    智能体每次调用工具都要运行它。路径里有空格或中文都可以。

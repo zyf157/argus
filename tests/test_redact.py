@@ -58,7 +58,7 @@ class RedactTextTests(unittest.TestCase):
     def test_secrets_written_in_chinese_are_redacted(self):
         """回归：中文用户习惯把口令直接写在指令里（"密码：xxx"），以前只认 NAME=value 这种英文写法，原样落进了日志。"""
         cases = {
-            "sqlserver数据库，ip:192.0.2.10 端口：1433 用户名：readonly_user 密码：Demo@2026 检查一下是否为只读权限": "Demo@2026",
+            "sqlserver数据库，ip:192.0.2.10 端口：1433 用户名：readonly_user 密码：Demo@2026 帮我列出里面有哪些表": "Demo@2026",
             "数据库密码是 Hunter2-secret，帮我连一下": "Hunter2-secret",
             "把 api 密钥改成 sk-live-1234567890abcdef": "sk-live-1234567890abcdef",
             "redis口令=abcdefgh1234，端口 6379": "abcdefgh1234",
@@ -70,9 +70,9 @@ class RedactTextTests(unittest.TestCase):
                 self.assertIn("cn-secret", found)
                 self.assertIn("‹REDACTED:cn-secret#", out)
                 self.assertNotIn(secret, out)                      # 标记里只有指纹，还原不出原值
-        out, _ = redact.redact_text("密码：Demo@2026 检查一下")
+        out, _ = redact.redact_text("密码：Demo@2026 看一下表结构")
         self.assertTrue(out.startswith("密码：‹REDACTED:cn-secret#"), out)      # 口令前面的说明文字原样保留
-        self.assertTrue(out.endswith("› 检查一下"), out)
+        self.assertTrue(out.endswith("› 看一下表结构"), out)
 
     def test_ordinary_talk_about_passwords_is_left_alone(self):
         for text in ["密码错误次数太多", "密码是空的", "忘记密码了怎么办", "密码：", "口令为空", "密钥是什么", "请输入密码:",
