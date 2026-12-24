@@ -1,10 +1,12 @@
 name: package
 
-# 每次打 tag（v*）或手动触发时，在各个平台上各构建一份，产物作为 artifact 附在这次运行上。
+# 每次打 tag（v*）或手动触发时，在各个平台上各构建一个发布包：测试 → 构建 → 收集许可文本 → 冒烟测试 → 压包。
+#   手动触发：发布包作为 artifact 附在这次运行上，不发布。
+#   推 v* 标签：另外起一个 release 任务，把两个平台的包和 SHA256SUMS.txt 发到 Releases。
 # macOS 的包只能在 macOS 上构建（PyInstaller 不能跨平台），所以 Windows 以外的产物要靠这里的 CI。
-# 用法：仓库的 Actions 页面 → package → Run workflow（或推一个 v0.4.1 这样的 tag）；Fork 之后同样生效。
-# 这份配置已经在 Windows 和 macOS（Apple 芯片）的 runner 上各完整跑通过（测试、构建、冒烟测试、上传产物）。
-# macOS 的产物还没有在真实的 Mac 上用过。
+# 发新版：把 argus/__init__.py 和 CHANGELOG.md 里的版本改好 → 提交 → git tag v<版本号> → git push origin v<版本号>。
+# 标签和程序里的版本号对不上、或 CHANGELOG.md 里没有这个版本的条目时，直接失败，不发出去。
+# 这份配置已经在 Windows 和 macOS（Apple 芯片）的 runner 上各完整跑通过。macOS 的产物还没有在真实的 Mac 上用过。
 # 英特尔芯片的 Mac 不在这里构建：GitHub 免费提供的最后一个 Intel 镜像（macos-13）已于 2025-12-04 下线，
 # 需要在 Intel Mac 上本地构建，或者在账号有付费 larger runner 时自行加一项 Intel 的 runner。
 
@@ -13,26 +15,34 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
   build:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     env:
       PYTHONUTF8: "1"      # Windows 的 runner 默认不是 UTF-8，而测试和冒烟测试会打印中文
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: windows-x64, os: windows-latest, artifact: argus-windows-x64 }
-          - { name: macos-arm64, os: macos-latest, artifact: argus-macos-arm64 }
+          - { platform: windows-x64, os: windows-latest }
+          - { platform: macos-arm64, os: macos-latest }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Version
+        shell: bash
+        run: |
+          VERSION=$(python -c "import argus; print(argus.__version__)")
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "::error file=argus/__init__.py::标签 $GITHUB_REF_NAME 和程序里的版本号 v$VERSION 对不上"
+            exit 1
+          fi
       - name: Test
         run: python -m unittest discover -s tests
       - name: Build
@@ -40,6 +50,9 @@ jobs:
         run: |
           python -m pip install --quiet pyinstaller
           python -m PyInstaller packaging/Argus.spec --noconfirm --clean --distpath dist --workpath build
+      - name: Licenses
+        shell: bash
+        run: python packaging/collect_licenses.py dist/argus
       - name: Smoke test (the hook entry must work from the packaged program)
         shell: bash
         env:
@@ -51,7 +64,47 @@ jobs:
           echo '{"hook_event_name":"PreToolUse","session_id":"sess_smoke","tool_name":"Bash","tool_input":{"command":"echo hi"}}' \
             | "$BIN" hook --harness zcode --event PreToolUse --no-alerts
           "$BIN" list
+      - name: Package
+        shell: bash
+        run: python packaging/make_zip.py dist/argus "dist/argus-${{ env.VERSION }}-${{ matrix.platform }}.zip"
+      - name: Portable check (simulate carrying the zip to another computer)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python packaging/portable_check.py "dist/argus-${{ env.VERSION }}-windows-x64.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/argus/
+          name: argus-${{ env.VERSION }}-${{ matrix.platform }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: argus-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Notes
+        run: python packaging/release_notes.py "${GITHUB_REF_NAME#v}" > dist/notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Argus $VERSION" --notes-file dist/notes.md
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" dist/*.zip dist/SHA256SUMS.txt --clobber

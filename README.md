@@ -1,5 +1,8 @@
 # Argus —— AI 智能体行为审计与风险监视器
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![构建](https://github.com/zyf157/argus/actions/workflows/release.yml/badge.svg)](https://github.com/zyf157/argus/actions/workflows/release.yml)
+
 **Argus 记录 AI 智能体（ZCode、Claude Code、WorkBuddy、Codex、Copilot、千问办公……）在你机器上做过的每一次操作，分析风险点，核对 AI 的收尾总结与日志是否相符，并逐条对照“你要求的”和“它做到的”。**
 
 它不依赖 AI 的自我汇报。AI 说"没有删除任何文件"，Argus 看的是日志里有没有删除——
@@ -41,7 +44,8 @@
 ## 快速开始
 
 需要 Python 3.10+，**没有任何第三方依赖**，所有数据只留在本机。
-目标电脑没装 Python 的话，用按[打包](#打包)一节自己打出来的程序：**解压，双击 `argus.exe`，就这些**（详见[在另一台电脑上使用](#在另一台电脑上使用)）。
+不想装 Python 的话，用预编译包：到 [Releases](https://github.com/zyf157/argus/releases) 下载对应系统的 zip（Windows、macOS Apple 芯片），
+Windows 上**解压，双击 `argus.exe`，就这些**；也可以按[打包](#打包)一节自己构建（详见[在另一台电脑上使用](#在另一台电脑上使用)）。
 
 ```bash
 # 一步到位：检测本机的 AI 智能体 → 给能接入的注册 hook → 打开界面
@@ -223,26 +227,30 @@ Argus 可以打成**不依赖 Python 的单个程序目录**：
 
 ```bash
 bash packaging/build.sh          # Windows → dist/argus/argus.exe；macOS / Linux → dist/argus/argus
-python packaging/make_zip.py dist/argus dist/argus-0.4.1-windows-x64.zip   # 压成 zip：拷到别的电脑用的就是这个
+python packaging/collect_licenses.py dist/argus   # 把 Python、PyInstaller 的许可文本放进包里：要把包给别人，这一步就不能省
+python packaging/make_zip.py dist/argus dist/argus-0.4.2-windows-x64.zip   # 压成 zip：拷到别的电脑用的就是这个
 python packaging/smoke.py dist/argus/argus.exe     # 冒烟测试：在临时目录里跑一遍 hook / list / report / verify / 脱敏
-python packaging/portable_check.py dist/argus-0.4.1-windows-x64.zip   # 可移植性检查：模拟“拷到另一台电脑”之后的完整流程
+python packaging/portable_check.py dist/argus-0.4.2-windows-x64.zip   # 可移植性检查：模拟“拷到另一台电脑”之后的完整流程
 ```
 
-当前版本 0.4.1。打包后命令完全一样（`argus.exe agents`、`argus.exe install --harness zcode`……），hook 直接指向程序本身，
+当前版本 0.4.2。打包后命令完全一样（`argus.exe agents`、`argus.exe install --harness zcode`……），hook 直接指向程序本身，
 所以它天然在工作区之外。用“单目录”而不是“单文件”：单文件每次启动都要先解压，而 hook 每个事件都要启动一次进程。
 拷到别的电脑之前先跑一遍可移植性检查：它把 zip 解压到带空格和中文的新路径、不让 PATH 里有 Python，再造一台“另一台电脑”
 （独立的用户目录，里面装了几个智能体），走一遍安装、hook、诊断、仪表盘，以及“解压后直接双击”“装完又移动了目录”“把历史记录搬过去”
 这三种情况，不碰本机真实的配置和日志。
 
 **PyInstaller 不能跨平台打包**：Windows 的包必须在 Windows 上构建，macOS 的包必须在 macOS 上构建。
-`.github/workflows/release.yml` 是一份 GitHub Actions 配置：推一个 `v*` 标签，或在仓库的 Actions 页面手动触发，会在 Windows 和
-macOS（Apple 芯片）上各跑一遍测试、构建一份并做冒烟测试，产物附在那次运行上（Fork 之后同样可用）。
-这份配置已经在两个平台上各完整跑通过一次；**macOS 的产物还没有在真实的 Mac 上用过**。
+`.github/workflows/release.yml` 是一份 GitHub Actions 配置。**推一个 `v*` 标签**，它会在 Windows 和 macOS（Apple 芯片）上各跑一遍
+测试、构建发布包、做冒烟测试（Windows 上再跑一遍可移植性检查），然后把两个包和 `SHA256SUMS.txt` 发到
+[Releases](https://github.com/zyf157/argus/releases)；在 Actions 页面**手动触发**只产出构建、不发布。
+发新版的步骤写在 [CHANGELOG.md](CHANGELOG.md) 开头。
+这份配置已经在两个平台上各完整跑通过；**macOS 的产物还没有在真实的 Mac 上用过**。Fork 之后同样可用（发布会发到你自己的仓库）。
 英特尔芯片的 Mac 需要在那台 Mac 上本地构建（GitHub 免费的 Intel 镜像已下线）。
 
 ### 在另一台电脑上使用
 
-拷过去的就是[打包](#打包)一节里压出来的 zip（Windows 版 `argus-0.4.1-windows-x64.zip`，约 9.5 MB，解压后 20 MB），那台电脑**不需要装 Python**，要求 Windows 10 及以上、64 位。
+拷过去的是从 [Releases](https://github.com/zyf157/argus/releases) 下载的 zip，或者自己按[打包](#打包)一节压出来的 zip（Windows 版
+`argus-0.4.2-windows-x64.zip`，约 9.5 MB，解压后 20 MB），那台电脑**不需要装 Python**，要求 Windows 10 及以上、64 位。
 
 1. 把 zip 拷过去（U 盘、局域网、网盘都行），解压。不要放在智能体会去改动的项目目录里，也不要直接在 U 盘上运行——
    智能体每次调用工具都要运行它。路径里有空格或中文都可以。
@@ -265,7 +273,20 @@ macOS（Apple 芯片）上各跑一遍测试、构建一份并做冒烟测试，
 - 记录保存在那台电脑当前用户的 `%USERPROFILE%\.argus` 下，**不会自动同步**。想连历史一起搬，就把这个目录整个拷过去（哈希链不受路径影响，`verify` 照常通过）。
 - 每台电脑都要各自运行一次 Argus 来注册 hook。
 
-macOS 或 Linux：拷整个项目目录，装 Python 3.10+ 后运行 `./argus.sh`（不带参数，同样是一键开始；没有任何第三方依赖）；
+### macOS（Apple 芯片）
+
+到 [Releases](https://github.com/zyf157/argus/releases) 下载 `argus-<版本>-macos-arm64.zip`，在终端里：
+
+```bash
+unzip argus-0.4.2-macos-arm64.zip
+xattr -cr argus        # 程序没有签名：浏览器下载的文件带着隔离标记，不清掉系统会拦着不让运行
+./argus/argus          # 一键开始：检测 → 接入 → 打开监视界面
+```
+
+之后每次想看界面，再运行一次 `./argus/argus`。记录保存在 `~/.argus`，其余和 Windows 一样。
+**macOS 的包是在 CI 上构建并做过冒烟测试的，还没有在真实的 Mac 上接入智能体跑过。**
+
+Linux 或英特尔芯片的 Mac：拷整个项目目录，装 Python 3.10+ 后运行 `./argus.sh`（不带参数，同样是一键开始；没有任何第三方依赖）；
 想要不依赖 Python 的程序，在那台机器上运行 `bash packaging/build.sh`。**这条路径没有实测过。**
 
 ## 配置
@@ -313,7 +334,7 @@ macOS 或 Linux：拷整个项目目录，装 Python 3.10+ 后运行 `./argus.sh
 python -X utf8 -m unittest discover -s tests
 ```
 
-291 个测试：日志哈希链与崩溃恢复（含日志写不进去时 hook 不崩）、脱敏（含误报样本与中文口令）、shell 解析、路径分类（含 macOS 的
+296 个测试：日志哈希链与崩溃恢复（含日志写不进去时 hook 不崩）、脱敏（含误报样本与中文口令）、shell 解析、路径分类（含 macOS 的
 用户临时目录、`/private/` 写法、显示路径的分隔符）、
 事件归组（没有回合号的 hook 记录按用户指令划分回合、调用归到所在回合）、
 规则（表驱动，含"必须不报"；含脚本里读环境变量的三档划分）、
@@ -324,7 +345,8 @@ python -X utf8 -m unittest discover -s tests
 WorkBuddy / 千问办公本地记录导入（含千问真实消息格式的回归样本）、老会话续聊（接入 hook 之前的历史并入同一个会话、
 接入之后不重复导入、哪些回合来自宿主记录要标出来）、会话名称与搜索、`agents` 扫描（有记录才打勾）、
 "已注册但被宿主拦着"的诊断、一键开始（自动接入 / 重复运行不重复接入 / 修复指向旧位置的 hook / 卸载过的不接回）、
-仪表盘接口与安全边界（重载在后台进行、请求不等它；重载失败时沿用上一份快照并自己重试）、对账。
+仪表盘接口与安全边界（重载在后台进行、请求不等它；重载失败时沿用上一份快照并自己重试）、对账、
+打包流程（许可文本收集、Release 说明取对应版本的那一段、README 与版本号对得上）。
 ## 目录
 
 ```
@@ -346,9 +368,17 @@ argus/
   claims.py          声明-事实核对          guard.py    可选的执行前守卫
   report.py          文本 / Markdown 报告   dashboard.py + web/   本地界面
   coverage.py        与宿主日志对账         doctor.py  alerts.py  notify.py  cli.py
-packaging/           打包：PyInstaller 配置、构建脚本、冒烟测试（smoke.py）、可移植性检查（portable_check.py）、GitHub Actions
+packaging/           打包：PyInstaller 配置、构建脚本、冒烟测试（smoke.py）、可移植性检查（portable_check.py）、
+                     许可文本收集（collect_licenses.py）、GitHub Actions（release.yml）
 tests/               单元测试
 docs/REQUIREMENTS.md 需求分析与设计
+CHANGELOG.md         每个版本改了什么
+LICENSE              MIT 许可证
 ```
 
 需求分析、设计取舍、与同类项目的对比、路线图：见 [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)。
+
+## 许可证
+
+[MIT](LICENSE)。预编译包里另外带着 Python 解释器（Python 软件基金会许可证）和 PyInstaller 的引导程序（GPL v2 + 引导程序例外），
+它们的许可文本在包内的 `LICENSES/` 目录里。
