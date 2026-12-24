@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 IS_WIN = sys.platform == "win32"
+_SEP = "\\" if IS_WIN else "/"          # 显示路径用的分隔符
 
 _MSYS_DRIVE = re.compile(r"^/([A-Za-z])(/.*)?$")          # Git Bash: /c/Users/x
 _WSL_DRIVE = re.compile(r"^/mnt/([A-Za-z])(/.*)?$")       # WSL: /mnt/c/Users/x
@@ -99,13 +100,14 @@ def is_within(path: str | None, root: str | None) -> bool:
 
 
 def display_path(path: str | None) -> str:
-    """给人看的路径：把 home 目录缩写成 ~。"""
+    """给人看的路径：把 home 目录缩写成 ~。分隔符用当前系统的写法——显示路径还会被拿去取文件名、
+    还原成绝对路径（见 artifacts.absolute），在 macOS / Linux 上写成反斜杠就全对不上了。"""
     if not path:
         return ""
     h = os.path.normcase(str(home())).replace("/", "\\")
     p = os.path.normcase(path).replace("/", "\\")
     if p.startswith(h + "\\"):
-        return "~" + path.replace("/", "\\")[len(h):]     # 用比较用的长度去截原始大小写的路径
+        return "~" + path.replace("/", _SEP)[len(h):]          # 用比较用的长度去截原始大小写的路径
     return path
 
 
@@ -115,7 +117,7 @@ def rel_display(path: str | None, workspace: str | None = None) -> str:
         return ""
     if workspace and is_within(path, workspace):
         w = os.path.normcase(workspace).replace("/", "\\").rstrip("\\")
-        return path.replace("/", "\\")[len(w):].lstrip("\\") or "."
+        return path.replace("/", _SEP)[len(w):].lstrip(_SEP) or "."
     return display_path(path)
 
 

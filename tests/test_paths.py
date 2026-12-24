@@ -25,6 +25,18 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(paths.normalize_path("/c/Users/x"), os.path.join("C:" + os.sep, "Users", "x"))
 
 
+    def test_display_paths_use_the_native_separator(self):
+        """回归（macOS / Linux）：显示路径以前一律写成反斜杠，后面再拿它取文件名、还原成绝对路径时全对不上——
+        "只修改了 X" 的核对于是永远判成"还有没交代的改动"，改动清单里的文件全成了"不在磁盘上"。"""
+        ws = WS.replace("\\", "/")
+        shown = paths.rel_display(ws + "/src/deep/a.py", ws)
+        self.assertEqual(shown, os.path.join("src", "deep", "a.py"))
+        self.assertEqual(os.path.basename(shown), "a.py")          # 显示路径能直接取文件名（以前在 macOS / Linux 上取出来是整段路径）
+        self.assertEqual(paths.rel_display(ws, ws), ".")
+        self.assertEqual(paths.display_path(HOME.replace("\\", "/") + "/.ssh/id_rsa"), "~" + os.sep + os.path.join(".ssh", "id_rsa"))
+        self.assertEqual(paths.rel_display(ws + "/a.py", ws), "a.py")
+
+
 class IsWithinTests(unittest.TestCase):
     def test_boundary(self):
         self.assertTrue(paths.is_within(os.path.join(WS, "a.txt"), WS))

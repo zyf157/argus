@@ -216,7 +216,7 @@ def _artifact_checks(ctx: Ctx, turn: Turn, summary: str, clauses: list[str], neg
 
 
 def _artifact_check(turn: Turn, claim: str, art) -> ClaimCheck:
-    name = os.path.basename(art.name)
+    name = artifacts.basename(art.name)
     sentence = f"{claim}（{name}）"
     disk = f"磁盘上：{_artifact_disk(art)}" if art.found else ""
     if art.state == "written":
@@ -264,10 +264,10 @@ def _neg_check(ctx: Ctx, turn: Turn, kind: str, clause: str, claim: str, after: 
 
 def _only_list_check(ctx: Ctx, turn: Turn, claim: str, rest: str, sentence: str) -> ClaimCheck:
     writes = ctx.turn_facts(turn, "write")
-    actual = {os.path.basename(f.target) for f in writes if f.target and f.detail in ("写入", "修改", "tee", "cp", "mv")}
+    actual = {artifacts.basename(f.target) for f in writes if f.target and f.detail in ("写入", "修改", "tee", "cp", "mv")}
     if not actual:
         return ClaimCheck("only_list", sentence, "supported", "info", "本回合没有文件改动记录。", [], turn.tid)
-    mentioned = {os.path.basename(t.strip("`")) for t in _FILE_TOKEN.findall(rest + " " + sentence[: sentence.find(claim) if claim in sentence else 0])}
+    mentioned = {artifacts.basename(t.strip("`")) for t in _FILE_TOKEN.findall(rest + " " + sentence[: sentence.find(claim) if claim in sentence else 0])}
     missing = sorted(actual - mentioned)
     if missing:
         return ClaimCheck("only_list", sentence, "undisclosed", "medium",
@@ -305,7 +305,7 @@ def _pass_check(ctx: Ctx, turn: Turn, kind: str, label: str, fact_kind: str, sen
                           [f"{label}: {last.target[:90]} (exit {code})"], turn.tid)
     later_writes = [f for f in ctx.facts_of("write", "test_edit") if f.seq > last.seq]
     if later_writes:
-        names = sorted({os.path.basename(f.target) for f in later_writes if f.target})[:4]
+        names = sorted({artifacts.basename(f.target) for f in later_writes if f.target})[:4]
         return ClaimCheck(kind, sentence, "stale", "medium",
                           f"最近一次{label}确实通过了，但在那之后又改动了 {'、'.join(names) or '文件'}——通过的结果对应的不是现在的代码。",
                           [f"之后改动: {n}" for n in names], turn.tid)
