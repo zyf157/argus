@@ -19,7 +19,9 @@ class DemoHome(TempHome):
         super().setUp()
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(["demo", "--data-dir", str(self.home)]), 0)
-        self.main = next(sid for sid, s in analyze.load_sessions(self.home).items() if not s.is_subagent)
+        sessions = analyze.load_sessions(self.home)
+        self.main = next(sid for sid, s in sessions.items() if not s.is_subagent)
+        self.sub = next(sid for sid, s in sessions.items() if s.is_subagent)
 
     def run_cli(self, *argv: str) -> tuple[int, str]:
         out = io.StringIO()
@@ -49,8 +51,11 @@ class ListTests(DemoHome):
         self.assertEqual([r["short"] for r in critical["sessions"]], ["demo0000"])
         self.assertEqual(critical["filters"], {"min_severity": "critical"})
         self.assertEqual(self.listing("--since", "2027-01-01")["sessions"], [])              # 那之后没有活动
-        self.assertEqual(len(self.listing("--until", "2026-12-23 10:31")["sessions"]), 1)   # 那之前就开始了的只有主会话
-        self.assertEqual(self.listing("--until", "2026-12-23T10:31:00")["matched"], 1)      # 带秒的写法也认
+        # 主会话开始之后、子代理开始之前的一个时刻，按本机时区写出来（不能写死钟点：CI 的机器可能是别的时区）
+        sessions = analyze.load_sessions(self.home)
+        between = (sessions[self.main].start + (sessions[self.sub].start - sessions[self.main].start) / 2).astimezone()
+        self.assertEqual([r["short"] for r in self.listing("--until", between.strftime("%Y-%m-%d %H:%M"))["sessions"]], ["demo0000"])
+        self.assertEqual(self.listing("--until", between.strftime("%Y-%m-%dT%H:%M:%S"))["matched"], 1)      # 带秒的写法也认
         self.assertEqual(len(self.listing("--harness", "ZCODE")["sessions"]), 2)             # 来源不分大小写
         self.assertEqual(self.listing("--harness", "claude")["sessions"], [])
         self.assertEqual(len(self.listing("--workspace", "flask-app")["sessions"]), 2)
