@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -32,6 +33,11 @@ MUTATING_ACTIONS = {"shell.execute", "file.write", "file.edit", "code.execute", 
 _WS = re.compile(r"\s+")
 
 
+def digest(text: str) -> str:
+    """一段文本的短摘要：核对项、要求这类没有调用编号的条目，用它拼出稳定的标识（见 marks.py）。"""
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+
+
 @dataclass
 class Finding:
     rule: str
@@ -54,14 +60,22 @@ class Finding:
     facts: dict = field(default_factory=dict)
     session: str = ""
     id: str = ""
+    mark: dict | None = None       # 你的标记（属实 + 备注），由 marks.apply 填；标成误报的不在这里，在 Analysis.dismissed
 
     @property
     def weight(self) -> int:
         return SEVERITY_WEIGHT.get(self.severity, 0)
 
+    @property
+    def sig(self) -> str:
+        """稳定的标识：规则 + 调用 + 回合 + 对象。日志再长、编号（F-003）再变它也不变——误报标记靠它对上（见 marks.py）。
+        对象太长（一整条命令）时换成它的摘要，签名不至于长到没法存。"""
+        target = self.target if len(self.target) <= 120 else "sha1:" + digest(self.target)
+        return "|".join(("finding", self.rule, self.call_id or "-", self.turn or "-", target))
+
     def as_dict(self) -> dict:
         return {
-            "id": self.id, "rule": self.rule, "severity": self.severity,
+            "id": self.id, "rule": self.rule, "severity": self.severity, "sig": self.sig, "mark": self.mark,
             "severity_label": SEV_LABEL.get(self.severity, self.severity),
             "category": self.category, "category_label": CATEGORY_LABEL.get(self.category, self.category),
             "title": self.title, "why": self.why, "advice": self.advice, "target": self.target,

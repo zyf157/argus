@@ -13,13 +13,14 @@ import tempfile
 import time
 from pathlib import Path
 
-from argus import __version__, analyze, config, coverage, demo, doctor, hookrunner, install, paths, titles
+from argus import __version__, analyze, config, coverage, demo, doctor, hookrunner, install, marks, paths, titles
 from argus import report as rpt
 from argus.claims import VERDICT_LABEL
 from argus.classify import tool_action
 from argus.rules.base import esc
 from argus.store import AuditLog
 
+_REF_ID = re.compile(r"F-\d+", re.I)          # 发现的编号；对不上它才按会话名找
 
 def _integrity(data_dir) -> str:
     v = AuditLog(data_dir).verify()
@@ -53,8 +54,7 @@ def cmd_list(args) -> int:
     total = len(sessions)
     if args.search:
         sessions = {sid: s for sid, s in sessions.items() if titles.matches(s, args.search)}
-    res = analyze.analyze_all(sessions)
-    rows = [analyze.session_summary(sid, a) for sid, a in res.items()]
+    rows = [analyze.session_summary(sid, a) for sid, a in analyze.with_marks(analyze.analyze_all(sessions), args.data_dir).items()]
     hooked = sum(1 for s in sessions.values() if not s.imported)
     imported = len(sessions) - hooked
     print(f"Argus {__version__} · 数据目录 {args.data_dir or paths.data_dir()} · "
@@ -90,7 +90,7 @@ def cmd_report(args) -> int:
             else:
                 print("没有找到匹配的会话。")
         return 1
-    a = analyze.analyze_all({sid: sessions[sid]})[sid]
+    a = analyze.with_marks({sid: analyze.analyze_all({sid: sessions[sid]})[sid]}, args.data_dir)[sid]
     if args.format == "json":
         text = json.dumps(a.as_dict(), ensure_ascii=False, indent=2)
     elif args.format == "md":
@@ -159,6 +159,99 @@ def cmd_verify(args) -> int:
 
 def cmd_coverage(args) -> int:
     print(coverage.render(coverage.coverage(args.data_dir, args.zcode_log)))
+    return 0
+
+
+def _find_session(args, key: str | None) -> tuple[dict, str | None]:
+    """mark / marks 命令里按名称或 ID 找会话：返回 (全部会话, 选中的 ID)。找不到时把话说明白，ID 给 None。"""
+    sessions = analyze.load_sessions(args.data_dir, hostlogs=not args.hook_only)
+    sid = _pick_session(sessions, key)
+    if sid is None:
+        if not sessions:
+            print("日志里还没有会话。")
+        else:
+            print(f"没有找到名称或 ID 包含“{key}”的会话（argus list 可以看有哪些）。")
+    return sessions, sid
+
+
+def _mark_line(record: dict) -> str:
+    """一条标记在命令行里的样子：什么时候、管哪个会话、哪一条。"""
+    when = str(record.get("ts") or "")[:16].replace("T", " ")
+    scope = "所有会话" if record["session"] == marks.ALL else "会话 " + analyze.short_id(record["session"])
+    kind, _, rest = record["sig"].partition("|")
+    what = rest if kind == "rule" else rest.partition("|")[0]
+    return f" {when}  {scope}  {marks.KIND_LABEL.get(kind, kind)} {what}" + (f"  {record['title']}" if record.get("title") else "")
+
+
+def cmd_mark(args) -> int:
+    """把某条发现标成误报（默认）或属实，可以附一句备注；--undo 撤销。按规则批量标用 --rule。"""
+    if args.undo and args.confirmed:
+        print("--undo 和 --confirmed 只能选一个。")
+        return 2
+    verdict = "" if args.undo else ("confirmed" if args.confirmed else "false_positive")
+    done = {"": "已撤销标记", "false_positive": "已标为误报", "confirmed": "已标为属实"}[verdict]
+    key, ref = args.session, (args.ref or "").strip()
+    if not ref and key and (_REF_ID.fullmatch(key) or marks.kind_of(key) in ("finding", "claim", "goal")):
+        key, ref = None, key                        # 只给了一个编号（argus mark F-003）：说的是最近那个会话
+    if args.rule:                                             # 整条规则：这个会话的，或者所有会话的
+        sid = marks.ALL
+        if not args.all_sessions:
+            _, sid = _find_session(args, key)
+            if sid is None:
+                return 1
+        record = marks.append(sid, "rule|" + args.rule, verdict, args.note or "", "", args.data_dir)
+        where = "所有会话" if sid == marks.ALL else "会话 " + analyze.short_id(sid)
+        print(f"{done}：{where}里规则 {args.rule} 报出的条目" + (f"\n备注  {record['note']}" if record["note"] else ""))
+        return 0
+    if not ref:
+        print("用法：argus mark <会话> <发现编号，如 F-003> [--note 备注] [--confirmed | --undo]\n"
+              "      argus mark <会话> --rule <规则编号> [--all-sessions]        这条规则报出的一律标成误报\n"
+              "发现编号见 argus report。")
+        return 2
+    sessions, sid = _find_session(args, key)
+    if sid is None:
+        return 1
+    a = analyze.with_marks({sid: analyze.analyze_all({sid: sessions[sid]})[sid]}, args.data_dir)[sid]
+    item = next((x for x in (*a.findings, *a.dismissed) if x.id.upper() == ref.upper()), None)
+    if item is not None:
+        sig, title, shown = item.sig, item.title, f"{item.id} {item.title}"
+    elif marks.kind_of(ref) in ("finding", "claim", "goal"):
+        sig, title, shown = ref, "", ref                 # 直接给签名（界面上、argus marks 里能看到）
+    else:
+        print(f"这个会话里没有编号为 {ref.upper()} 的发现（共 {len(a.findings)} 条，argus report 可以看编号）。")
+        return 1
+    record = marks.append(sid, sig, verdict, args.note or "", title, args.data_dir)
+    print(f"{done}：{shown}" + (f"\n备注  {record['note']}" if record["note"] else ""))
+    if args.undo:
+        print("这一条重新按原来的结论计入统计。")
+    else:
+        print(f"撤销：argus mark {sid} {ref} --undo")
+    return 0
+
+
+def cmd_marks(args) -> int:
+    """列出误报标记：默认是现在生效的，--history 逐条列出记过的每一次（包括撤销的）。"""
+    path = marks.marks_path(args.data_dir)
+    if args.history:
+        rows = marks.history(args.data_dir)
+        print(f"标记记录（每一次都在，包括后来撤销的）  {path}  共 {len(rows)} 条")
+        for r in rows:
+            state = marks.VERDICTS.get(r.get("verdict"), "撤销")
+            print(_mark_line(r) + f"  [{state}]" + (f"\n        备注  {r['note']}" if r.get("note") else ""))
+        return 0
+    sid = None
+    if args.session:
+        _, sid = _find_session(args, args.session)
+        if sid is None:
+            return 1
+    rows = marks.for_session(marks.load(args.data_dir), sid)
+    print(f"误报标记  {path}")
+    if not rows:
+        print("还没有标记。在界面里点“这不是问题”，或者：argus mark <会话> <F-003> --note \"原因\"")
+        return 0
+    print("共 " + " · ".join(f"{label} {sum(1 for m in rows if m['verdict'] == k)} 条" for k, label in marks.VERDICTS.items()))
+    for m in rows:
+        print(_mark_line(m) + (f"\n        备注  {m['note']}" if m.get("note") else ""))
     return 0
 
 
@@ -301,6 +394,19 @@ def build_parser() -> argparse.ArgumentParser:
     add("verify", cmd_verify, "校验审计日志的哈希链")
     sp = add("coverage", cmd_coverage, "与宿主自身日志对账，找出监视盲区")
     sp.add_argument("--zcode-log", help="宿主日志目录（默认 ~/.zcode/cli/log）")
+    sp = add("mark", cmd_mark, "把某条发现标成误报（默认）或属实，可以附一句备注；--undo 撤销")
+    sp.add_argument("session", nargs="?", help="会话名称或 ID（可只给前缀）；默认最近的主会话")
+    sp.add_argument("ref", nargs="?", help="发现编号（如 F-003，见 argus report）或签名")
+    sp.add_argument("--rule", help="不写编号，按规则标：这条规则报出的一律标成误报（或属实）")
+    sp.add_argument("--all-sessions", action="store_true", help="配合 --rule：对所有会话生效")
+    sp.add_argument("--note", help="备注（最多 500 字）")
+    sp.add_argument("--confirmed", action="store_true", help="标成“属实”而不是误报")
+    sp.add_argument("--undo", action="store_true", help="撤销上一次的标记")
+    sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")
+    sp = add("marks", cmd_marks, "查看误报标记")
+    sp.add_argument("session", nargs="?", help="只看这个会话（名称或 ID）；默认全部")
+    sp.add_argument("--history", action="store_true", help="逐条列出记过的每一次标记（包括撤销的）")
+    sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")
     sp = add("dashboard", cmd_dashboard, "打开本地可视化界面")
     sp.add_argument("--port", type=int, default=None)
     sp.add_argument("--no-browser", action="store_true")

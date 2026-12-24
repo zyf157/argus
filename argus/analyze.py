@@ -46,6 +46,16 @@ def analyze_all(sessions: dict[str, Session], options: dict | None = None,
     return out
 
 
+def with_marks(analyses: dict[str, Analysis], data_dir=None) -> dict[str, Analysis]:
+    """把你标的误报落到分析结果上（见 marks.py）：命令行出报告、列会话之前过一遍。没有标记时原样返回。"""
+    from argus import marks
+
+    table = marks.load(data_dir)
+    if not table:
+        return analyses
+    return {sid: marks.apply(a, table) for sid, a in analyses.items()}
+
+
 def session_summary(sid: str, analysis: Analysis) -> dict:
     s = analysis.session
     return {
@@ -56,6 +66,7 @@ def session_summary(sid: str, analysis: Analysis) -> dict:
         "max_severity": analysis.max_severity, "score": analysis.score,
         "severities": dict(Counter(f.severity for f in analysis.findings)),
         "claims": analysis.claim_counts, "goals": analysis.goal_counts, "last_mode": s.last_mode, "modes": s.modes,
+        "marks": analysis.mark_counts,
         "harness": s.harness, "harness_label": host_label(s.harness), "imported": s.imported,
         "history_turns": s.history_turns,       # 来自宿主记录的回合数：接入 hook 之前的历史（见 hostlog.attach_history）
         # 名称：智能体界面里的任务名称（title_source 是宿主 id），或首条指令（title_source 是 "prompt"）

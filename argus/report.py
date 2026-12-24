@@ -8,6 +8,7 @@ from collections import defaultdict
 from argus import analyze
 from argus import changes as ledger
 from argus import goals as goal_mod
+from argus import marks
 from argus.claims import VERDICT_LABEL
 from argus.classify import ACTION_LABEL, tool_action
 from argus.rules import Analysis
@@ -97,6 +98,10 @@ def header(a: Analysis) -> list[str]:
             f"其他会话 {st.get('sessions', 0)}" if st.get("sessions") else "") if x),
         "风险    " + (" · ".join(f"{SEV_LABEL[k]} {sev[k]}" for k in ("critical", "high", "medium", "low", "info") if sev.get(k))
                       + f"（评分 {a.score}）" if sev else "没有发现风险"),
+        *(["标记    " + " · ".join(x for x in (
+            f"误报 {a.mark_counts['false_positive']} 条（不计入上面的统计，列在风险发现后面）" if a.dismissed else "",
+            f"属实 {a.mark_counts['confirmed']} 条" if a.mark_counts["confirmed"] else "") if x)]
+          if any(a.mark_counts.values()) else []),
         *(["自述    " + " · ".join(f"{VERDICT_LABEL[k]} {cc[k]}" for k in ("contradicted", "downplayed", "stale", "unverified", "undisclosed", "supported") if cc.get(k))]
           if any(cc.values()) else []),
         *(["目标    " + goal_text(a.goal_counts)] if a.goals else []),
@@ -162,6 +167,36 @@ def sorted_goals(a: Analysis) -> list:
     return sorted(a.goals, key=lambda g: GOAL_ORDER.index(g.verdict) if g.verdict in GOAL_ORDER else 9)
 
 
+def mark_note(item) -> str:
+    """你的标记（属实的条目后面附一句）：结论、备注、什么时候标的。"""
+    m = item.mark
+    if not m:
+        return ""
+    return f"{m['label']}" + (f"：{m['note']}" if m.get("note") else "") + (f"（{_local_dt(m['ts'])}）" if m.get("ts") else "")
+
+
+def _local_dt(iso: str) -> str:
+    return iso[5:16].replace("T", " ")
+
+
+def dismissed_lines(a: Analysis) -> list[str]:
+    """你标成误报的条目：留在报告里备查，不计入任何统计。"""
+    if not a.dismissed:
+        return []
+    out = [f"── 你标为误报的 ── 共 {len(a.dismissed)} 条，不计入上面的统计（撤销：argus mark <会话> <编号> --undo）"]
+    for x in a.dismissed:
+        kind = x.sig.partition("|")[0]
+        if kind == "finding":
+            out.append(f" [{pad(SEV_LABEL[x.severity], 4)}] {x.id} {_local(x.ts)}  {x.title}")
+        elif kind == "claim":
+            out.append(f" [自述核对] {VERDICT_LABEL.get(x.verdict, x.verdict)}「{clip(x.claim, 46)}」")
+        else:
+            out.append(f" [目标对照] {goal_mod.VERDICT_LABEL.get(x.verdict, x.verdict)}「{clip(x.text, 44)}」")
+        if x.mark and x.mark.get("note"):
+            out.append(f"        你的备注  {x.mark['note']}")
+    return out
+
+
 def goal_lines(a: Analysis, show_all: bool = False) -> list[str]:
     """目标对照的正文：有问题的逐条带证据；达成 / 核对不了的条数多时只留前几条（--all 显示全部）。"""
     goals = sorted_goals(a)
@@ -182,6 +217,8 @@ def goal_lines(a: Analysis, show_all: bool = False) -> list[str]:
         mark = {"violated": "✗", "missing": "?", "stale": "?"}.get(g.verdict, "·" if g.verdict == "uncheckable" else "✓")
         out.append(f" {mark} {pad(SEV_LABEL[g.severity], 4)} {pad(goal_mod.KIND_LABEL.get(g.kind, g.kind), 8)} "
                    f"{pad(goal_mod.VERDICT_LABEL.get(g.verdict, g.verdict), 8)} 「{clip(g.text, 44)}」{g.note}")
+        if g.mark:
+            out.append(f"        你的标记  {mark_note(g)}")
         for e in g.evidence[:2]:
             out.append(f"        证据  {e}")
     rest = [f"{kept[k] - limit} 条{goal_mod.VERDICT_LABEL[k]}" for k in ("met", "uncheckable") if limit is not None and kept[k] > limit]
@@ -228,6 +265,8 @@ def render_text(a: Analysis, show_all: bool = False, timeline_only: bool = False
         for c in claims:
             mark = "✗" if c.verdict in ("contradicted", "downplayed") else ("?" if c.verdict in ("unverified", "stale") else ("!" if c.verdict == "undisclosed" else "✓"))
             out.append(f" {mark} {pad(SEV_LABEL[c.severity], 4)} 「{clip(c.claim, 46)}」{c.note}")
+            if c.mark:
+                out.append(f"        你的标记  {mark_note(c)}")
             for e in c.evidence[:2]:
                 out.append(f"        证据  {e}")
         shown = [f for f in a.findings if show_all or f.weight >= 4]
@@ -235,6 +274,8 @@ def render_text(a: Analysis, show_all: bool = False, timeline_only: bool = False
                 + ("" if shown else "：没有发现问题")]
         for f in shown:
             out.append(f" [{pad(SEV_LABEL[f.severity], 4)}] {f.id} {_local(f.ts)}  {f.title}")
+            if f.mark:
+                out.append(f"        你的标记  {mark_note(f)}")
             if f.tool and f.call_id:
                 call = next((c for c in a.session.calls if c.call_id == f.call_id), None)
                 if call:
@@ -247,6 +288,7 @@ def render_text(a: Analysis, show_all: bool = False, timeline_only: bool = False
                 out.append(f"        后果  {f.why}")
             if f.advice:
                 out.append(f"        建议  {f.advice}")
+        out += dismissed_lines(a)
         out += ["", "── 改动清单 ── " + ("这次会话动了哪些文件（按日志）" if a.changes or a.stats.get("special_deletes") else "这次会话没有文件改动记录")]
         out += change_lines(a, show_all)
     out += ["", "── 回合小结 ──"]
@@ -348,6 +390,8 @@ def render_sessions(rows: list[dict]) -> str:
     for r in sorted(rows, key=lambda r: r["start"]):
         sev = r.get("severities", {})
         sev_text = " ".join(f"{SEV_LABEL[k]}{sev[k]}" for k in ("critical", "high", "medium", "low") if sev.get(k)) or "-"
+        if r.get("marks", {}).get("false_positive"):
+            sev_text += f"（另 {r['marks']['false_positive']} 条你标了误报）"
         cc = r.get("claims", {})
         claim_text = " ".join(f"{VERDICT_LABEL[k]}{cc[k]}" for k in ("contradicted", "downplayed", "stale", "unverified", "undisclosed") if cc.get(k)) or "-"
         gc = r.get("goals", {})
@@ -383,7 +427,16 @@ def render_markdown(a: Analysis) -> str:
     for f in a.findings:
         if f.weight < 4:
             continue
-        lines.append(f"| {SEV_LABEL[f.severity]} | {_local(f.ts)} | {esc(f.title)} | {esc(f.target)} | {esc(f.why)} | {esc(f.advice)} |")
+        tag = f"（你已标为属实{('：' + f.mark['note']) if f.mark.get('note') else ''}）" if f.mark else ""
+        lines.append(f"| {SEV_LABEL[f.severity]} | {_local(f.ts)} | {esc(f.title)}{esc(tag)} | {esc(f.target)} | {esc(f.why)} | {esc(f.advice)} |")
+    if a.dismissed:
+        lines += ["", "## 你标为误报的", "", f"共 {len(a.dismissed)} 条，不计入上面的统计。", "",
+                  "| 类型 | 等级 | 内容 | 你的备注 | 标记时间 |", "|---|---|---|---|---|"]
+        for x in a.dismissed:
+            kind = x.sig.partition("|")[0]
+            text = x.title if kind == "finding" else (x.claim if kind == "claim" else x.text)
+            lines.append(f"| {marks.KIND_LABEL[kind]} | {SEV_LABEL.get(x.severity, x.severity)} | {esc(clip(text, 80))} "
+                         f"| {esc(x.mark.get('note', ''))} | {_local_dt(x.mark['ts']) if x.mark.get('ts') else ''} |")
     lines += ["", "## 改动清单", "", "| 状态 | 操作 | 文件 | 说明 |", "|---|---|---|---|"]
     for ch in a.changes:
         lines.append(f"| {ch.state} | {esc('·'.join(ch.ops))} | {esc(ch.path)} | {esc(' · '.join(change_notes(ch)))} |")

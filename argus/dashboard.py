@@ -6,11 +6,15 @@
   * 只绑定回环地址，并校验 Host 头（防 DNS 重绑定：别的网站无法借浏览器读取这里的审计数据）；
   * 只提供白名单内的几个静态文件，没有任何按路径读文件的接口；
   * 页面数据全部由前端用 textContent 渲染，不拼接 HTML；日志里的敏感值在写入时就已脱敏。
+  * 唯一的写接口是 POST /api/marks（误报标记）：Host、Origin 必须是本机这一页，Content-Type 必须是 JSON，
+    请求体不超过几 KB，还必须带上页面从 /api/overview 拿到的一次性令牌——别的网页伪造不了这样的请求。
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -22,7 +26,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from argus import __version__, analyze, changes as ledger, config, coverage, hostlog, hosts, paths, report as rpt, titles
+from argus import __version__, analyze, changes as ledger, config, coverage, hostlog, hosts, marks, paths, report as rpt, titles
 from argus import alerts as alert_mod
 from argus.classify import tool_action
 from argus.events import Event, build_sessions, from_records
@@ -41,6 +45,7 @@ COVERAGE_TTL = 30.0   # 扫宿主日志比较重，最多每 30 秒做一次
 RELOAD_PAUSE = 1.0    # 宿主连续写入时，两次重载之间歇一会儿：数据晚一两秒，仪表盘不至于一直占着一个核
 RELOAD_RETRY = 5.0    # 重载出错后，隔这么久再试
 HOST_STAMP_TTL = 1.0  # 宿主记录、会话名称这些文件的修改时间：一秒内不重复扫（一轮轮询里的几个请求共用一次）
+MARK_BODY_MAX = 4096  # POST /api/marks 的请求体上限：一条标记连备注加起来远用不了这么多
 
 
 class _Snapshot:
@@ -73,6 +78,7 @@ class State:
         self._busy = threading.Lock()           # 后台重载线程"有人在干活"的标记
         self._retry_after = 0.0
         self._born = time.time_ns()             # 本次启动的时间：放进总览的"版本"里，和上一次运行区分开
+        self.token = secrets.token_urlsafe(32)  # 页面写标记时要带的令牌：每次启动换一个，随 /api/overview 发给页面
         self._stamp: tuple | None = None
         self._hosts_stamp: tuple | None = None
         self._hosts_stamp_at = 0.0
@@ -138,12 +144,12 @@ class State:
             self._wake()
 
     def _stamp_now(self) -> tuple:
-        # hook 日志一两个文件，每次都看（新事件要尽快出现）；宿主那几十个文件一秒内不重复扫
+        # hook 日志和标记文件一两个文件，每次都看（新事件、刚标的误报要尽快出现）；宿主那几十个文件一秒内不重复扫
         now = time.monotonic()
         if self._hosts_stamp is None or now - self._hosts_stamp_at >= HOST_STAMP_TTL:
             self._hosts_stamp = (self._host_stamp() if self.hostlogs else (), self._title_stamp())
             self._hosts_stamp_at = now
-        return (self._stamp_of(self.data_dir / "log"),) + self._hosts_stamp
+        return (self._stamp_of(self.data_dir / "log"), self._file_stamp(self.data_dir / "marks.jsonl")) + self._hosts_stamp
 
     def _wake(self) -> None:
         """叫醒后台重载。同一时间只跑一个；刚失败过的等一会儿再试（不然每次轮询都撞同一个错）。"""
@@ -184,6 +190,7 @@ class State:
             except Exception:                                                   # 宿主记录读不了不影响 hook 记录的展示
                 pass
         titles.apply(sessions, self.home)
+        marked = self._marks()                     # 你标过的误报 / 属实：分析之后套上去，标一条不用重新分析
         analyses: dict[str, Analysis] = {}
         cache: dict[str, tuple[tuple, Analysis]] = {}
         by_call: dict[tuple[str, str], list] = {}
@@ -197,6 +204,7 @@ class State:
                 except Exception as exc:  # 单个会话出错不影响其它会话
                     analysis = Analysis(session, [], [], {"error": repr(exc)[:300]})
                     broken.add(sid)
+            analysis = marks.apply(analysis, marked)   # 标成误报的不计入统计；没有标记命中时就是原来那个对象
             cache[sid] = (key, analysis)
             analyses[sid] = analysis
             for f in analysis.findings:                 # 实时事件列表要用：每次调用最重的几条发现
@@ -252,6 +260,9 @@ class State:
     def _alerts(self, limit: int) -> list:
         return self._read_file("alerts.jsonl", lambda p: alert_mod.load_alerts(limit, self.data_dir))
 
+    def _marks(self) -> dict:
+        return self._read_file("marks.jsonl", lambda p: marks.load(self.data_dir))
+
     def snapshot(self) -> "_Snapshot":
         self.refresh()
         return self._snap
@@ -267,8 +278,19 @@ class State:
                 return False
             time.sleep(0.02)
 
+    def refresh_now(self, timeout: float = 3.0) -> bool:
+        """日志（或标记）变了就重读，并等这一轮读完——写完标记这类改完要立刻看到结果的地方用。返回有没有等到。"""
+        deadline = time.monotonic() + timeout
+        while True:
+            self.refresh()
+            if self._snap is not None and self._stamp_now() == self._stamp:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+
     def etag_of(self, snap: "_Snapshot") -> str:
-        """总览的"版本"：日志、宿主记录、告警、配置，任何一个变了它就变。页面带着它来问，没变就不必再传一遍。
+        """总览的"版本"：日志、宿主记录、标记、告警、配置，任何一个变了它就变。页面带着它来问，没变就不必再传一遍。
         带上本次启动的时间：仪表盘重启后版本号从头数，不能和页面手里上一次运行留下的版本对上（会错回"没变"）。"""
         return '"%x-%d-%s-%s"' % (self._born, snap.version, self._file_stamp(self.data_dir / "alerts.jsonl"),
                                  self._file_stamp(self.data_dir / "config.json"))
@@ -282,6 +304,7 @@ class State:
             "sessions": self._rows_for(snap), "alerts": self._alerts(50),
             "config": self._read_file("config.json", lambda p: config.load()),
             "partial": snap.partial,
+            "token": self.token,            # 页面写标记（POST /api/marks）时要带上
         }
 
     def session(self, sid: str) -> dict | None:
@@ -378,17 +401,68 @@ def make_handler(state: State):
             if self.command != "HEAD":
                 self.wfile.write(body)
 
-        def _json(self, obj, status: int = 200, etag: str | None = None) -> None:
-            self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
-                       {"ETag": etag} if etag else None)
+        def _json(self, obj, status: int = 200, etag: str | None = None, extra: dict | None = None) -> None:
+            headers = dict(extra or {})
+            if etag:
+                headers["ETag"] = etag
+            self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", headers)
 
         def _host_ok(self) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
             port = self.server.server_address[1]
             return host in (f"127.0.0.1:{port}", f"localhost:{port}")
 
+        def _same_origin(self) -> bool:
+            """浏览器在跨源请求上一定会带 Origin：不是本机这一页发来的，一律不收。"""
+            port = self.server.server_address[1]
+            origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+            return origin in (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
+
         def do_HEAD(self) -> None:
             self.do_GET()
+
+        def do_POST(self) -> None:
+            """唯一会写东西的接口：误报标记。任何一步不过就拒绝，并关掉这条连接
+            （请求体没有读干净，留在连接里会搅乱下一个请求）。"""
+            def refuse(status: int, message: str, *, close: bool = True) -> None:
+                self._json({"error": message}, status, extra={"Connection": "close"} if close else None)
+
+            if not self._host_ok():
+                return refuse(403, "forbidden")
+            if urllib.parse.urlsplit(self.path).path != "/api/marks":
+                return refuse(404, "没有这个接口")
+            if not self._same_origin():
+                return refuse(403, "只接受本机仪表盘页面发来的请求")
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+                return refuse(415, "请求体必须是 JSON")
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if not 0 < length <= MARK_BODY_MAX:
+                too_big = f"请求体必须在 1 到 {MARK_BODY_MAX} 字节之间"
+                if 0 < length <= 64 * MARK_BODY_MAX:
+                    self.rfile.read(length)               # 不太大的读完丢掉：连接还能接着用
+                    return refuse(413, too_big, close=False)
+                return refuse(413, too_big)
+            try:
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                return refuse(400, "请求体不是合法的 JSON")
+            if not isinstance(data, dict):
+                return refuse(400, "请求体必须是一个 JSON 对象")
+            token = data.get("token")
+            if not isinstance(token, str) or not hmac.compare_digest(token.encode("utf-8"), state.token.encode("utf-8")):
+                return refuse(403, "令牌不对：请刷新页面后重试")
+            try:
+                record = marks.append(session=data.get("session"), sig=data.get("sig"), verdict=data.get("verdict") or "",
+                                      note=data.get("note") or "", title=data.get("title") or "", data_dir=state.data_dir)
+            except ValueError as exc:
+                return refuse(400, str(exc))
+            except OSError as exc:
+                return refuse(500, f"标记没有写进去：{exc}")
+            state.refresh_now()                # 等这一轮重载结束：页面紧接着拿到的总览、详情就是标记之后的
+            self._json({"ok": True, "mark": record, "marks": marks.for_session(state._marks(), record["session"])})
 
         def do_GET(self) -> None:
             if not self._host_ok():

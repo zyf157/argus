@@ -22,6 +22,7 @@ class Analysis:
     stats: dict
     goals: list = field(default_factory=list)        # goal_mod.Goal：你要求的 ↔ 日志里发生的 ↔ AI 怎么说的
     changes: list = field(default_factory=list)      # ledger.FileChange：这次会话动过的文件
+    dismissed: list = field(default_factory=list)    # 你标成"误报"的条目（Finding / ClaimCheck / Goal）：留在报告里，不计入任何统计
 
     @property
     def max_severity(self) -> str:
@@ -31,6 +32,12 @@ class Analysis:
     @property
     def score(self) -> int:
         return sum(f.weight for f in self.findings)
+
+    @property
+    def mark_counts(self) -> dict:
+        """误报 N 条（已不计入统计）、属实 M 条。"""
+        return {"false_positive": len(self.dismissed),
+                "confirmed": sum(1 for x in (*self.findings, *self.claims, *self.goals) if x.mark and x.mark["verdict"] == "confirmed")}
 
     @property
     def claim_counts(self) -> dict:
@@ -63,6 +70,8 @@ class Analysis:
             "goals": self.goal_counts,
             "goals_detail": [g.as_dict() for g in self.goals],
             "changes": [c.as_dict() for c in self.changes],
+            "marks": self.mark_counts,
+            "dismissed": [{"type": x.sig.partition("|")[0], **x.as_dict()} for x in self.dismissed],
         }
 
 

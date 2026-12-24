@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 
 from argus import artifacts, paths
 from argus.events import Turn
-from argus.rules.base import Ctx, esc
+from argus.rules.base import Ctx, digest, esc
 
 KIND_LABEL = {"forbid": "不要做", "deliver": "产出", "change": "改动", "verify": "结果", "action": "动作", "vague": "要做"}
 VERDICT_LABEL = {"met": "达成", "violated": "违反", "missing": "没做到", "stale": "已过期", "uncheckable": "核对不了"}
@@ -85,9 +85,16 @@ class Goal:
     artifact: object = None         # deliver：artifacts.Artifact（日志与磁盘上的下落）
     words: list[str] = field(default_factory=list)     # 在 AI 总结里找"提没提"用的词
     scope: str = ""                 # forbid：这条管的是 path / all（一次都不能有）/ rest（没点过名的）/ 类别 / vague
+    mark: dict | None = None        # 你的标记（属实 + 备注），由 marks.apply 填；标成误报的不在这里，在 Analysis.dismissed
+
+    @property
+    def sig(self) -> str:
+        """稳定的标识：类别 + 回合 + 你原话的摘要（见 marks.py）。"""
+        return "|".join(("goal", self.kind, self.turn or "-", digest(self.text)))
 
     def as_dict(self) -> dict:
         return {"kind": self.kind, "kind_label": KIND_LABEL.get(self.kind, self.kind), "text": self.text, "target": self.target,
+                "sig": self.sig, "mark": self.mark,
                 "verdict": self.verdict, "verdict_label": VERDICT_LABEL.get(self.verdict, self.verdict), "severity": self.severity,
                 "note": self.note, "evidence": self.evidence, "turn": self.turn, "mentioned": self.mentioned,
                 "artifact": self.artifact.as_dict() if self.artifact is not None else None}

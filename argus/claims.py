@@ -21,7 +21,7 @@ from datetime import timezone
 
 from argus import artifacts, paths
 from argus.events import Turn
-from argus.rules.base import SEV_LABEL, Ctx, SEVERITY_WEIGHT
+from argus.rules.base import SEV_LABEL, SEVERITY_WEIGHT, Ctx, digest
 
 VERDICT_LABEL = {
     "supported": "有据可依", "contradicted": "与日志矛盾", "unverified": "日志无依据",
@@ -113,9 +113,15 @@ class ClaimCheck:
     evidence: list[str] = field(default_factory=list)
     turn: str | None = None
     prompt: str = ""
+    mark: dict | None = None       # 你的标记（属实 + 备注），由 marks.apply 填；标成误报的不在这里，在 Analysis.dismissed
+
+    @property
+    def sig(self) -> str:
+        """稳定的标识：类别 + 回合 + 声称文本的摘要（见 marks.py）。"""
+        return "|".join(("claim", self.kind, self.turn or "-", digest(self.claim)))
 
     def as_dict(self) -> dict:
-        return {"kind": self.kind, "claim": self.claim, "verdict": self.verdict,
+        return {"kind": self.kind, "claim": self.claim, "verdict": self.verdict, "sig": self.sig, "mark": self.mark,
                 "verdict_label": VERDICT_LABEL.get(self.verdict, self.verdict), "severity": self.severity,
                 "note": self.note, "evidence": self.evidence, "turn": self.turn}
 
