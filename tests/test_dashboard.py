@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import contextlib
+import csv
 import io
 import json
+import re
 import sys
 import threading
 import time
@@ -173,6 +175,37 @@ class DashboardApiTests(TempHome):
         self.assertEqual(status, 200)
         self.assertEqual(len(json.loads(body)["findings"]), 22)
 
+    def test_export_all_sessions_as_csv(self):
+        """全部会话一览（给表格软件看）：带 BOM、中文列名、每个会话一行，数字和总览对得上。"""
+        rows = json.loads(self.get("/api/overview")[1])["sessions"]
+        status, body, headers = self.get("/api/export?format=csv")
+        self.assertEqual(status, 200)
+        self.assertIn("attachment", headers["Content-Disposition"])
+        self.assertTrue(body.startswith(b"\xef\xbb\xbf"))                     # 不带 BOM 的话 Excel 把中文读成乱码
+        lines = body.decode("utf-8-sig").splitlines()
+        self.assertEqual(lines[0].split(","), ["名称", "会话 ID", "开始", "最后活动", "AI 工具", "工作区", "结论", "严重", "高", "中", "低", "提示",
+                                               "总结不符", "要求没做到", "误报标记", "属实标记"])
+        table = list(csv.reader(lines[1:]))
+        self.assertEqual(len(table), len(rows))
+        by_id = {r["id"]: r for r in rows}
+        for line in table:
+            row = by_id[line[1]]
+            self.assertEqual(line[6], row["headline"])
+            self.assertEqual([int(x) for x in line[7:12]], [row["severities"].get(k, 0) for k in ("critical", "high", "medium", "low", "info")])
+            self.assertEqual(int(line[12]), sum(row["claims"][k] for k in ("contradicted", "downplayed", "unverified", "undisclosed")))
+            self.assertEqual(int(line[13]), row["goals"]["bad"])
+            self.assertEqual(int(line[14]), row["marks"]["false_positive"])
+
+    def test_plain_text_endpoint(self):
+        """界面用的白话文案：术语表（带别名）、各种对照、每个动作的说法、标签页名。"""
+        status, body, _ = self.get("/api/plain")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["tabs"]["findings"], "哪些操作有风险")
+        self.assertTrue(data["glossary"] and all({"term", "aliases", "text"} <= set(g) for g in data["glossary"]))
+        self.assertIn("shell.execute", data["actions"])
+        self.assertEqual(data["severity"]["critical"], "需要你马上确认")
+
     def test_live_events_in_a_log_whose_chain_forked(self):
         """链分叉过的日志序号不单调：按位置找"游标之后"的事件，不会把旧支线里序号更大的记录当成新到的。"""
         from argus import hookrunner
@@ -305,14 +338,21 @@ class DashboardApiTests(TempHome):
     def test_page_assets_render_text_only(self):
         _, appjs, _ = self.get("/app.js")
         _, views, _ = self.get("/views.js")
-        for name, script in (("app.js", appjs), ("views.js", views)):
+        _, html, _ = self.get("/")
+        scripts = {"app.js": appjs.decode("utf-8"), "views.js": views.decode("utf-8")}
+        for name, text in scripts.items():
             with self.subTest(name=name):
-                text = script.decode("utf-8")
-                self.assertNotIn("innerHTML", text)
-                self.assertNotIn("insertAdjacentHTML", text)
-                self.assertNotIn("document.write", text)
-                self.assertNotIn("eval(", text)
-
+                for banned in ("innerHTML", "insertAdjacentHTML", "document.write", "eval(", "outerHTML", "new Function",
+                               'setAttribute("style"', ".style."):      # 数据只能当文本放进去；样式只能用类名（页面不允许内联样式）
+                    self.assertNotIn(banned, text)
+        page = html.decode("utf-8")
+        for banned in ("style=", "<style", "onclick=", "onload=", "onerror=", "javascript:"):   # 安全策略会拦下这些，页面上会报错
+            self.assertNotIn(banned, page)
+        # 脚本里按 id 取的元素，页面里（或者脚本自己建的）得有
+        both = scripts["app.js"] + scripts["views.js"]
+        wanted = set(re.findall(r'getElementById\("([^"]+)"\)', both))
+        declared = set(re.findall(r'\bid="([^"]+)"', page)) | set(re.findall(r'\bid: "([^"]+)"', both))
+        self.assertEqual(wanted - declared, set())
 
     # ---- 已在运行 / 端口冲突 ----
     def test_a_running_dashboard_is_reused_only_for_the_same_data(self):

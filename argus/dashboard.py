@@ -11,7 +11,9 @@
 """
 from __future__ import annotations
 
+import csv
 import hmac
+import io
 import json
 import os
 import secrets
@@ -26,7 +28,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from argus import __version__, analyze, changes as ledger, config, coverage, hostlog, hosts, marks, paths, report as rpt, titles
+from argus import __version__, analyze, changes as ledger, config, coverage, hostlog, hosts, marks, paths, plain, report as rpt, titles
 from argus import alerts as alert_mod
 from argus.classify import tool_action
 from argus.events import Event, build_sessions, from_records
@@ -494,6 +496,8 @@ def make_handler(state: State):
                 if path == "/api/events":
                     after = max(0, int(single("after", "0") or 0))
                     return self._json(state.events_after(after, min(1000, max(1, int(single("limit", "300"))))))
+                if path == "/api/plain":                 # 界面用的文案（术语表、白话对照）：页面打开时取一次
+                    return self._json(plain.web_text())
                 if path == "/api/coverage":
                     return self._json(state.coverage())
                 if path == "/api/export":
@@ -510,7 +514,10 @@ def make_handler(state: State):
             self._send(200, body, ctype)
 
         def _export(self, sid: str, fmt: str) -> None:
-            a = state.snapshot().analyses.get(sid)
+            snap = state.snapshot()
+            if fmt == "csv":                                # 所有会话一览，给 Excel / WPS 看
+                return self._csv(state.overview(snap)["sessions"])
+            a = snap.analyses.get(sid)
             if a is None:
                 return self._json({"error": "没有这个会话"}, 404)
             if fmt == "json":
@@ -521,6 +528,29 @@ def make_handler(state: State):
                 body, ext, ctype = rpt.render_markdown(a).encode("utf-8"), "md", "text/markdown; charset=utf-8"
             name = f"argus-report-{analyze.short_id(sid).replace(' ', '-')}.{ext}"
             self._send(200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
+
+        def _csv(self, rows: list) -> None:
+            buf = io.StringIO()
+
+            def cell(value) -> str:
+                # 名称、工作区来自 AI 工具：以 = + - @ 开头的内容前面加一个引号，表格软件就不会把它当公式执行
+                text = "" if value is None else str(value)
+                return "'" + text if text[:1] in ("=", "+", "-", "@") else text
+
+            head = ["名称", "会话 ID", "开始", "最后活动", "AI 工具", "工作区", "结论", "严重", "高", "中", "低", "提示",
+                    "总结不符", "要求没做到", "误报标记", "属实标记"]
+            w = csv.writer(buf, lineterminator="\r\n")
+            w.writerow(head)
+            for r in rows:
+                sev, cc = r["severities"], r["claims"]
+                w.writerow([cell(x) for x in (
+                    r["title"], r["id"], r["start"].replace("T", " "), r["end"].replace("T", " "), r["harness_label"], r["workspace"],
+                    r["headline"], sev.get("critical", 0), sev.get("high", 0), sev.get("medium", 0), sev.get("low", 0), sev.get("info", 0),
+                    cc["contradicted"] + cc["downplayed"] + cc["unverified"] + cc["undisclosed"], r["goals"]["bad"],
+                    r["marks"]["false_positive"], r["marks"]["confirmed"])])
+            # 带 BOM：不带的话 Excel 会把中文读成乱码
+            self._send(200, b"\xef\xbb\xbf" + buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8",
+                       {"Content-Disposition": 'attachment; filename="argus-sessions.csv"'})
 
     return Handler
 

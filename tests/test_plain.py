@@ -195,7 +195,10 @@ class OutputTests(TempHome):
     def test_json_carries_plain_words_and_summary(self):
         data = self.analysis.as_dict()
         self.assertEqual(data["summary"]["level"], "critical")
-        self.assertEqual(sorted(data["summary"]), ["actions", "headline", "level", "points"])
+        self.assertEqual(sorted(data["summary"]), ["action_tabs", "actions", "headline", "level", "point_tabs", "points"])
+        self.assertEqual(data["summary"]["point_tabs"][0], "timeline")           # 每条要点都说了点它该跳到哪一页
+        self.assertEqual(len(data["summary"]["point_tabs"]), len(data["summary"]["points"]))
+        self.assertEqual(len(data["summary"]["action_tabs"]), len(data["summary"]["actions"]))
         hit = next(f for f in data["findings"] if f["rule"] == "delete.outside")
         self.assertEqual(sorted(hit["plain"]), ["do", "impact", "what"])
         self.assertTrue(all("plain" in f for f in data["findings"]))

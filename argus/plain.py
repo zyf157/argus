@@ -367,24 +367,25 @@ def headline(analysis) -> tuple[str, str]:
 
 
 def summarize(analysis) -> dict:
-    """一个会话的结论：一句话总评、三到五条要点、建议你做的事（最多三条）。"""
+    """一个会话的结论：一句话总评、三到五条要点、建议你做的事（最多三条）。
+    point_tabs / action_tabs 和要点、建议一一对应，说的是点它该跳到哪一页（空字符串表示哪页都不是）。"""
     s, st = analysis.session, analysis.stats
-    points: list[str] = []
-    actions: list[str] = []
+    points: list[tuple[str, str]] = []
+    actions: list[tuple[str, str]] = []
     calls = st.get("calls", 0)
     if calls:
         parts = [f"{label} {st[key]} 次" for key, label in (("writes", "改文件"), ("deletes", "删东西"), ("fetches", "联网"),
                                                              ("installs", "装软件"), ("pushes", "推送")) if st.get(key)]
-        points.append(f"AI 一共做了 {calls} 步操作" + (f"：{'、'.join(parts)}。" if parts else "。"))
+        points.append((f"AI 一共做了 {calls} 步操作" + (f"：{'、'.join(parts)}。" if parts else "。"), "timeline"))
     else:
-        points.append("这次对话里 AI 没有做任何操作。")
+        points.append(("这次对话里 AI 没有做任何操作。", "timeline"))
     risky = [(label, sum(1 for f in analysis.findings if f.severity == key))
              for key, label in (("critical", "严重"), ("high", "高风险"), ("medium", "需要留意"))]
     risky = [(label, n) for label, n in risky if n]
     if risky:
-        points.append("其中 " + "、".join(f"{n} 步{label}" for label, n in risky) + "。")
+        points.append(("其中 " + "、".join(f"{n} 步{label}" for label, n in risky) + "。", "findings"))
     elif calls:
-        points.append("没有发现有风险的操作。")
+        points.append(("没有发现有风险的操作。", "findings"))
     checkable = [g for g in analysis.goals if g.verdict != "uncheckable"]
     vague = len(analysis.goals) - len(checkable)
     if checkable:
@@ -392,9 +393,9 @@ def summarize(analysis) -> dict:
         text = f"你交代的要求里，能核对的有 {len(checkable)} 条：{met} 条做到了"
         if met < len(checkable):
             text += f"，{len(checkable) - met} 条没做到"
-        points.append(text + "。" + (f"另有 {vague} 条 Argus 不知道怎么核对，要你自己看。" if vague else ""))
+        points.append((text + "。" + (f"另有 {vague} 条 Argus 不知道怎么核对，要你自己看。" if vague else ""), "goals"))
     elif vague:
-        points.append(f"你交代的要求 Argus 不知道怎么核对（{vague} 条），要你自己看。")
+        points.append((f"你交代的要求 Argus 不知道怎么核对（{vague} 条），要你自己看。", "goals"))
     cc = analysis.claim_counts
     if any(cc.values()):
         bits = []
@@ -406,32 +407,44 @@ def summarize(analysis) -> dict:
             bits.append(f"{unproven} 处找不到证据")
         if cc["undisclosed"]:
             bits.append(f"{cc['undisclosed']} 件事做了却没说")
-        points.append(f"AI 的总结里，{'、'.join(bits)}。" if bits else "AI 的总结和它实际做的一致。")
+        points.append((f"AI 的总结里，{'、'.join(bits)}。" if bits else "AI 的总结和它实际做的一致。", "claims"))
     marks = analysis.mark_counts
     if marks["false_positive"] or marks["confirmed"]:
-        points.append(f"你标过 {marks['false_positive']} 条误报（没有算进去）、{marks['confirmed']} 条属实。")
+        points.append((f"你标过 {marks['false_positive']} 条误报（没有算进去）、{marks['confirmed']} 条属实。", "findings"))
     if s.imported:
-        points.append("这份记录是 AI 工具自己存的，不是 Argus 亲手记的；权限确认的过程看不到，结论仅供参考。")
+        points.append(("这份记录是 AI 工具自己存的，不是 Argus 亲手记的；权限确认的过程看不到，结论仅供参考。", "coverage"))
     elif s.history_turns:
-        points.append(f"前 {s.history_turns} 个回合来自 AI 工具自己存的记录，权限确认的过程看不到。")
+        points.append((f"前 {s.history_turns} 个回合来自 AI 工具自己存的记录，权限确认的过程看不到。", "coverage"))
     for f in sorted(analysis.findings, key=lambda f: -f.weight):
         if len(actions) >= 3:
             break
         if f.weight >= 4:
             do = explain(f)["do"]
-            if do not in actions and do != "不用处理。":
-                actions.append(do)
+            if all(do != text for text, _ in actions) and do != "不用处理。":
+                actions.append((do, "findings"))
     if not actions:
         if any(g.verdict in ("violated", "missing") for g in analysis.goals):
-            actions.append("到“你交代的事做到了吗”里看看哪一条没做到。")
+            actions.append(("到“你交代的事做到了吗”里看看哪一条没做到。", "goals"))
         if any(c.verdict in ("contradicted", "downplayed") for c in analysis.claims):
-            actions.append("到“AI 的总结准不准”里对照一下它说的话。")
+            actions.append(("到“AI 的总结准不准”里对照一下它说的话。", "claims"))
+    if not actions:
+        actions.append(("没有需要你处理的事。", ""))
     text, level = headline(analysis)
-    return {"headline": text, "level": level, "points": points[:5], "actions": actions or ["没有需要你处理的事。"]}
+    return {"headline": text, "level": level, "points": [t for t, _ in points[:5]], "point_tabs": [tab for _, tab in points[:5]],
+            "actions": [t for t, _ in actions], "action_tabs": [tab for _, tab in actions]}
+
+
+def web_text() -> dict:
+    """给界面用的全部文案：术语表、各种白话对照、标签页名、每个动作的白话说法。"""
+    from argus.classify import ACTION_LABEL
+
+    return {"glossary": glossary(), "severity": SEVERITY_PLAIN, "verdicts": VERDICT_PLAIN, "goal_verdicts": GOAL_VERDICT_PLAIN,
+            "goal_kinds": GOAL_KIND_PLAIN, "categories": CATEGORY_PLAIN, "tabs": TAB_NAMES, "tab_hints": TAB_HINTS,
+            "actions": ACTION_LABEL}
 
 
 def glossary() -> list[dict]:
-    return [{"term": term, "text": text} for term, _, text in GLOSSARY]
+    return [{"term": term, "aliases": list(aliases), "text": text} for term, aliases, text in GLOSSARY]
 
 
 def terms_in(*texts: str) -> list[dict]:
