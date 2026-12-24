@@ -16,25 +16,42 @@
   千问办公    ~/.qwenworkcn/.harness/<引擎>/qwenwork/qwenwork.db（SQLite：session / message / part）
              工具调用是 part 表里 type=tool 的行：state.input / state.output / state.time / state.status
 这些是各家内部格式，没有稳定性承诺，宿主升级后可能要跟着调整；读不了时返回空，不报错。
+
+解析出来的记录会记在 <数据目录>/cache/hostlog.json 里（都是脱敏之后的，src 仍是 hostlog）：下次启动时源文件没变的部分
+不用重新解析——实测这一步占了启动时间的九成。它只是宿主记录的衍生物，随时可以删，删了只是第一次慢一些；
+判断"变没变"看的是文件大小和修改时间，和它处在同一个信任域（见上）。
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import sqlite3
+import sys
+import threading
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from argus import hosts, titles
+from argus import __version__, hookrunner, hosts, paths, redact, titles
 from argus.events import Session, build_sessions, from_records
 from argus.hookrunner import _FIELD_LIMITS
 from argus.redact import Scrubber
 
 SEQ_BASE = 1_000_000_000          # 导入事件的序号从这里起，不会和真实日志的序号混在一起
 _RAW_LIMIT = 20000                # 送进脱敏器之前，先把超长的原始文本截一刀
-_CACHE: dict[str, tuple[tuple, list]] = {}
+_CACHE: dict[str, tuple] = {}     # 进程内：键 → (文件戳, 记录)
 _CACHE_LIMIT = 600
+_LOCK = threading.RLock()
+# 下面两个按"缓存文件"分开记（键是缓存文件的路径）：不同数据目录的条目不能写进同一个文件
+_TOUCHED: dict[str, set[str]] = {}   # 这一次 load_sessions 用到的键：保存时只写它们
+_FRESH: dict[str, set[str]] = {}     # 这一次进程里新解析出来、磁盘上还没有的键
+_DISK: dict[str, dict] = {}       # 从磁盘读进来的缓存，按缓存文件分
+_DISK_STAT: dict[str, tuple] = {}  # 上面每一份读的是文件的哪一版 (大小, 修改时间)；文件被重写就重读
+_DISK_FORMAT = 1
+_DISK_MAX_BYTES = 256 * 1024 * 1024
+_LOGIC: str | None = None
 
 
 def _iso(ms) -> str | None:
@@ -50,16 +67,146 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _cached(key: str, stamp, parse):
-    """按"文件没变就不重新解析"缓存。stamp 用 (大小, 修改时间)，宿主追加写入时自然失效。"""
-    hit = _CACHE.get(key)
-    if hit is not None and hit[0] == stamp:
-        return hit[1]
-    value = parse()
-    _CACHE[key] = (stamp, value)
-    while len(_CACHE) > _CACHE_LIMIT:
-        _CACHE.pop(next(iter(_CACHE)))
+def _jsonable(value):
+    """文件戳里的元组换成列表：磁盘上存成 JSON，读回来是列表，两边要能直接比。"""
+    if isinstance(value, tuple):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, list):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
     return value
+
+
+def _logic_stamp() -> str:
+    """解析和脱敏逻辑的指纹（这几个模块文件的 SHA-256）：代码变了——升级，或者改了字段长度、脱敏规则——
+    磁盘上的旧结果就不能再用。读不到源文件时退回用版本号。"""
+    global _LOGIC
+    if _LOGIC is None:
+        parts = []
+        for module in (sys.modules[__name__], redact, hookrunner):
+            try:
+                with open(module.__file__, "rb") as f:
+                    parts.append(hashlib.sha256(f.read()).hexdigest()[:16])
+            except (OSError, AttributeError, TypeError):
+                parts = []
+                break
+        _LOGIC = "-".join(parts) if parts else __version__
+    return _LOGIC
+
+
+def _disk_path() -> Path:
+    return paths.data_dir() / "cache" / "hostlog.json"
+
+
+def _scope() -> str:
+    """当前数据目录对应的缓存文件（进程内的记账按它分开）。"""
+    return os.path.normcase(str(_disk_path()))
+
+
+def _plausible(record) -> bool:
+    """磁盘缓存里的一条记录像不像导入记录。不像就丢掉这一条所在的条目，重新解析。"""
+    return (isinstance(record, dict) and record.get("src") == "hostlog" and isinstance(record.get("session"), str)
+            and isinstance(record.get("event"), str) and isinstance(record.get("data"), dict))
+
+
+def _disk_load() -> dict:
+    """把上一次保存的结果读进来。格式或逻辑指纹对不上、文件损坏：当作没有。
+    按文件的大小和修改时间记住读的是哪一版：别的进程（比如命令行的 argus list）重写了它，这里会重新读。"""
+    path = _disk_path()
+    key = os.path.normcase(str(path))
+    try:
+        st = path.stat()
+        stat = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        stat = ()
+    if _DISK_STAT.get(key) == stat and key in _DISK:
+        return _DISK[key]
+    entries: dict = {}
+    if stat and stat[0] <= _DISK_MAX_BYTES:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict) and data.get("format") == _DISK_FORMAT and data.get("logic") == _logic_stamp() \
+                and isinstance(data.get("entries"), dict):
+            for name, entry in data["entries"].items():
+                if isinstance(name, str) and isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], list) \
+                        and all(_plausible(r) for r in entry[1]):
+                    entries[name] = entry
+    _DISK[key], _DISK_STAT[key] = entries, stat
+    return entries
+
+
+def _disk_save() -> None:
+    """把这次新解析的条目写回磁盘（连同这次用到的其它条目一起写，源文件已经不在的条目自然丢掉）。
+    先写临时文件再改名：正在读的另一个进程不会读到写了一半的文件。"""
+    with _LOCK:
+        fresh = _FRESH.get(_scope()) or set()
+        if not fresh:
+            return
+        names = (_TOUCHED.get(_scope()) or set()) | fresh
+        fresh.clear()
+        entries = {name: [_CACHE[name][0], _CACHE[name][1]] for name in names if name in _CACHE}
+    path = _disk_path()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        body = json.dumps({"format": _DISK_FORMAT, "logic": _logic_stamp(), "entries": entries}, ensure_ascii=False)
+        if len(body) > _DISK_MAX_BYTES:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return
+    key = os.path.normcase(str(path))
+    with _LOCK:
+        _DISK[key] = entries
+        try:
+            _DISK_STAT[key] = (path.stat().st_size, path.stat().st_mtime_ns)
+        except OSError:
+            _DISK_STAT[key] = ()
+
+
+def _cached(key: str, stamp, parse, persist: bool = True):
+    """按"文件没变就不重新解析"缓存。stamp 用 (大小, 修改时间)，宿主追加写入时自然失效。
+    先看进程内的，再看磁盘上的；都没有才解析，解析完记下来等 load_sessions 写回磁盘。
+    persist=False 的只留在进程内（不是记录列表，或者算起来本来就很快）。"""
+    stamp = _jsonable(stamp)
+    scope = _scope()
+    with _LOCK:
+        if persist:
+            _TOUCHED.setdefault(scope, set()).add(key)
+        hit = _CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        disk = _disk_load().get(key) if persist else None
+        if disk is not None and disk[0] == stamp:
+            _CACHE[key] = (stamp, disk[1])
+            return disk[1]
+    value = parse()
+    with _LOCK:
+        _CACHE[key] = (stamp, value)
+        if persist:
+            _FRESH.setdefault(scope, set()).add(key)
+        while len(_CACHE) > _CACHE_LIMIT:
+            _CACHE.pop(next(iter(_CACHE)))
+    return value
+
+
+def _peek(key: str, stamp) -> bool:
+    """这个键的缓存对得上当前的文件戳吗（进程内或磁盘上）。"""
+    stamp = _jsonable(stamp)
+    with _LOCK:
+        hit = _CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return True
+        disk = _disk_load().get(key)
+        return disk is not None and disk[0] == stamp
 
 
 def _stamp(path: Path) -> tuple:
@@ -155,10 +302,11 @@ class _WorkBuddy:
             return []
         audit = root / "audit-log"
         audit_stamp = tuple(_stamp(p) for p in sorted(audit.rglob("*.jsonl"))) if audit.is_dir() else ()
-        decisions = _cached(f"wb-decisions:{root}", audit_stamp, lambda: self._decisions(root))
+        decisions = _cached(f"wb-decisions:{root}", audit_stamp, lambda: self._decisions(root), persist=False)
         out: list[dict] = []
         for path in transcripts:
-            out += _cached(f"wb:{path}", _stamp(path), lambda path=path: self._parse(path, decisions))
+            # 审计日志变了（多了一条批准 / 拦截记录），转写文件没变也要重新解析：权限确认的过程是从审计日志里来的
+            out += _cached(f"wb:{path}", (_stamp(path), audit_stamp), lambda path=path: self._parse(path, decisions))
         return out
 
     def _parse(self, path: Path, decisions: dict) -> list[dict]:
@@ -323,29 +471,60 @@ class _QwenWork:
         out: list[dict] = []
         for db in self.databases(home):
             stamp = (_stamp(db), _stamp(db.with_name(db.name + "-wal")))
-            out += _cached(f"qw:{db}", stamp, lambda db=db: self._parse(db))
+            # 整库的这一份只留在进程内（库没变时连 SQLite 都不用打开）；写上磁盘的是下面按会话分开的那些
+            out += _cached(f"qw:{db}", stamp, lambda db=db: self._parse(db), persist=False)
         return out
 
     def _parse(self, db: Path) -> list[dict]:
-        con = None
+        """整个库的记录。按会话分开缓存（见 _session_cached）：库一有变动，只重新转换变过的那个会话。"""
         try:
             con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)
-            con.execute("select id from session limit 1")                         # 表不在就放弃
-            sessions = con.execute("select id, parent_id, directory, time_created from session order by time_created").fetchall()
-            messages, parts = defaultdict(list), defaultdict(lambda: defaultdict(list))
-            for mid, sid, created, data in con.execute("select id, session_id, time_created, data from message order by rowid"):
-                messages[sid].append((mid, created, data))
-            for mid, sid, created, data in con.execute("select message_id, session_id, time_created, data from part order by rowid"):
-                parts[sid][mid].append((created, data))
         except sqlite3.Error:
             return []
+        try:
+            con.execute("select id from session limit 1")                         # 表不在就放弃
+            sessions = con.execute("select id, parent_id, directory, time_created from session order by time_created").fetchall()
+            # 每个会话的消息 / 片段各有几行、最后一行的行号、内容总长：变没变看这个
+            stats: dict = defaultdict(dict)
+            for table in ("message", "part"):
+                for sid, count, last, size in con.execute(
+                        f"select session_id, count(*), max(rowid), sum(length(data)) from {table} group by session_id"):
+                    stats[sid][table] = [count, last, size]
+            plan = [(str(sid), [parent, directory, created, dict(stats[sid])], (sid, parent, directory, created))
+                    for sid, parent, directory, created in sessions]
+            pending = [item for item in plan if not _peek(f"qw:{db}#{item[0]}", item[1])]
+            bulk = self._rows(con, [row[0] for _, _, row in pending]) if len(pending) > 8 else None   # 要转换的很多：一次把行都取出来
+            out: list[dict] = []
+            for key_sid, stamp, row in plan:
+                out += _cached(f"qw:{db}#{key_sid}", stamp,
+                               lambda row=row: self._session_cached(con, db, row, bulk[row[0]] if bulk is not None else None))
+        except sqlite3.Error:
+            pass                                                              # 库被锁 / 损坏 / 读不到：当作没有，能给出多少给多少
         finally:
-            if con is not None:
-                con.close()
-        out: list[dict] = []
-        for sid, parent, directory, created in sessions:
-            out += self._session(str(sid), bool(parent), directory, created, messages.get(sid, []), parts.get(sid, {}), db)
+            con.close()
         return out
+
+    @staticmethod
+    def _rows(con, sids: list) -> dict:
+        """按会话取好消息和片段（不解析）：{(会话 id, [(消息 id, 时间, data)]), {消息 id: [(时间, data)]}}。"""
+        out: dict = {sid: ([], defaultdict(list)) for sid in sids}
+        for sid in sids:
+            out[sid][0].extend(con.execute("select id, time_created, data from message where session_id = ? order by rowid", (sid,)))
+            for mid, created, data in con.execute("select message_id, time_created, data from part where session_id = ? order by rowid", (sid,)):
+                out[sid][1][mid].append((created, data))
+        return out
+
+    def _session_cached(self, con, db: Path, row: tuple, loaded) -> list[dict]:
+        sid, parent, directory, created = row
+        if loaded is not None:
+            messages, parts = loaded
+        else:
+            messages = con.execute("select id, time_created, data from message where session_id = ? order by rowid", (sid,)).fetchall()
+            parts: dict = defaultdict(list)
+            for mid, part_created, data in con.execute(
+                    "select message_id, time_created, data from part where session_id = ? order by rowid", (sid,)):
+                parts[mid].append((part_created, data))
+        return self._session(str(sid), bool(parent), directory, created, messages, parts, db)
 
     def _session(self, sid: str, is_sub: bool, directory, created: int, messages: list, parts: dict, db: Path) -> list[dict]:
         em = _Emitter("qwenwork", ("qw:subagent:" if is_sub else "qw:") + sid, str(db))
@@ -429,11 +608,14 @@ def load_sessions(home: Path | None = None, hooked: set[str] | None = None) -> d
     """所有可读的宿主记录 → 会话。hooked 是已经有 hook 记录的宿主原生会话 id：这些会话不导入
     （要把它们接入之前的历史并进 hook 会话，用 attach_history）。"""
     records: list[dict] = []
+    with _LOCK:
+        _TOUCHED[_scope()] = set()
     for adapter in ADAPTERS.values():
         try:
             records += adapter.records(home)
         except Exception:
             continue
+    _disk_save()
     if hooked:
         records = [r for r in records if not r["session"].startswith(("wb:", "qw:")) or titles.native_id(r["session"]) not in hooked]
     return build_sessions(from_records(records))

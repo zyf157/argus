@@ -580,11 +580,144 @@ class DashboardIntegrationTests(TempHome):
         self.assertTrue(any(line.startswith("来源    宿主本地会话记录") for line in detail["header"]))
 
 
-class MissingHomeTest(unittest.TestCase):
+def forget_in_process_cache() -> None:
+    """清掉进程内的记忆，只留磁盘上的缓存：相当于重新启动了一次。"""
+    hostlog._CACHE.clear()
+    hostlog._DISK.clear()
+    hostlog._DISK_STAT.clear()
+
+
+class HostRecordDiskCacheTests(TempHome):
+    """解析结果记在 <数据目录>/cache/hostlog.json：重新启动后，源文件没变的部分不重新解析。"""
+
+    def setUp(self):
+        super().setUp()
+        forget_in_process_cache()
+
+    def tearDown(self):
+        forget_in_process_cache()
+        super().tearDown()
+
+    def cache_file(self) -> Path:
+        return self.home / "cache" / "hostlog.json"
+
+    def _parse_counts(self):
+        """包一层计数：接下来一次 load_sessions 重新解析了多少个转写文件、多少个千问会话。"""
+        return (mock.patch.object(hostlog._WorkBuddy, "_parse", autospec=True, side_effect=hostlog._WorkBuddy._parse),
+                mock.patch.object(hostlog._QwenWork, "_session", autospec=True, side_effect=hostlog._QwenWork._session))
+
+    def test_saved_results_are_reused_after_a_restart(self):
+        write_workbuddy(self.home)
+        first = hostlog.load_sessions(self.home)
+        saved = json.loads(self.cache_file().read_text(encoding="utf-8"))
+        records = [r for _, recs in saved["entries"].values() for r in recs]
+        self.assertTrue(records)
+        self.assertTrue(all(r["src"] == "hostlog" for r in records))             # 里面只有导入记录，都标了来源
+        forget_in_process_cache()
+        wb, qw = self._parse_counts()
+        with wb as parse_wb, qw as convert_qw:
+            second = hostlog.load_sessions(self.home)
+        self.assertEqual((parse_wb.call_count, convert_qw.call_count), (0, 0))   # 一次都没有重新解析
+        self.assertEqual([e.record for e in second["wb:" + WB_SID].events], [e.record for e in first["wb:" + WB_SID].events])
+
+    def test_a_source_that_changed_is_parsed_again(self):
+        path = write_workbuddy(self.home)
+        first = hostlog.load_sessions(self.home)["wb:" + WB_SID]
+        forget_in_process_cache()
+        with open(path, "a", encoding="utf-8") as f:                              # 宿主追加了一条记录
+            size = path.stat().st_size
+            f.write(json.dumps({"type": "function_call", "id": "f9", "timestamp": T0 + 9500, "callId": "call_9", "name": "Glob",
+                                "arguments": "{\"pattern\": \"*\"}", "sessionId": WB_SID}) + "\n")
+            os.utime(path, ns=(0, size + 5))
+        wb, qw = self._parse_counts()
+        with wb as parse_wb:
+            again = hostlog.load_sessions(self.home)["wb:" + WB_SID]
+        self.assertEqual(parse_wb.call_count, 1)
+        self.assertEqual(len(again.calls), len(first.calls) + 1)
+
+    def test_a_source_rewritten_with_the_same_size_and_time_is_not_noticed(self):
+        """判断"变没变"只看大小和修改时间。宿主记录和被监视对象在同一个信任域里，这里不假装能发现这种改动。"""
+        path = write_workbuddy(self.home)
+        first = hostlog.load_sessions(self.home)["wb:" + WB_SID]
+        st = path.stat()
+        path.write_bytes(b"x" * st.st_size)                                       # 同样大小的一堆垃圾
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        forget_in_process_cache()
+        again = hostlog.load_sessions(self.home)["wb:" + WB_SID]
+        self.assertEqual(len(again.events), len(first.events))                    # 用的还是上次解析的结果
+
+    def test_cache_written_by_another_version_of_the_code_is_ignored(self):
+        write_workbuddy(self.home)
+        hostlog.load_sessions(self.home)
+        saved = json.loads(self.cache_file().read_text(encoding="utf-8"))
+        saved["logic"] = "something-else"
+        self.cache_file().write_text(json.dumps(saved), encoding="utf-8")
+        forget_in_process_cache()
+        wb, qw = self._parse_counts()
+        with wb as parse_wb:
+            hostlog.load_sessions(self.home)
+        self.assertEqual(parse_wb.call_count, 1)                                  # 逻辑变了：重新解析
+        self.assertEqual(json.loads(self.cache_file().read_text(encoding="utf-8"))["logic"], hostlog._logic_stamp())
+
+    def test_a_damaged_cache_file_is_ignored_and_replaced(self):
+        write_workbuddy(self.home)
+        self.cache_file().parent.mkdir(parents=True)
+        self.cache_file().write_text("{not json", encoding="utf-8")
+        sessions = hostlog.load_sessions(self.home)
+        self.assertIn("wb:" + WB_SID, sessions)
+        json.loads(self.cache_file().read_text(encoding="utf-8"))                 # 已经换成完好的
+
+    def test_entries_that_do_not_look_like_imported_records_are_dropped(self):
+        write_workbuddy(self.home)
+        hostlog.load_sessions(self.home)
+        saved = json.loads(self.cache_file().read_text(encoding="utf-8"))
+        for _, entry in saved["entries"].items():
+            entry[1][0]["src"] = "hook"                                            # 伪装成 hook 独立采集的记录
+        self.cache_file().write_text(json.dumps(saved), encoding="utf-8")
+        forget_in_process_cache()
+        wb, qw = self._parse_counts()
+        with wb as parse_wb:
+            sessions = hostlog.load_sessions(self.home)
+        self.assertEqual(parse_wb.call_count, 1)
+        self.assertTrue(all(e.record["src"] == "hostlog" for e in sessions["wb:" + WB_SID].events))
+
+    def test_only_the_qwen_sessions_that_changed_are_converted_again(self):
+        db = write_qwen(self.home)
+        first = hostlog.load_sessions(self.home)
+        con = sqlite3.connect(db)
+        base = {"role": "user", "agent": "qwenwork", "mode": "qwenwork", "path": "x"}
+        con.execute("insert into message values ('m_user2', 'ses_abc', ?, ?, ?)", (T0 + 20000, T0 + 20000, json.dumps(base)))
+        con.execute("insert into part values ('p_user2', 'm_user2', 'ses_abc', ?, ?, ?)",
+                    (T0 + 20000, T0 + 20000, json.dumps({"type": "text", "text": "再帮我看看 README"})))
+        con.commit()
+        con.close()
+        forget_in_process_cache()
+        wb, qw = self._parse_counts()
+        with qw as convert:
+            second = hostlog.load_sessions(self.home)
+        self.assertEqual(convert.call_count, 1)                                   # 只有 ses_abc 变了
+        self.assertEqual(second["qw:ses_abc"].turn_count, first["qw:ses_abc"].turn_count + 1)
+        sub = "qw:subagent:ses_sub"                                               # 没变的子代理会话：用的还是缓存里的记录
+        self.assertEqual([e.record for e in second[sub].events], [e.record for e in first[sub].events])
+
+    def test_a_new_audit_log_entry_updates_a_transcript_that_did_not_change(self):
+        """权限确认的过程来自 WorkBuddy 自己的审计日志：它多了一条记录，转写文件没变也要重新解析。"""
+        write_workbuddy(self.home)
+        first = hostlog.load_sessions(self.home)["wb:" + WB_SID]
+        self.assertIsNone(first.calls[1].asked)                                   # call_2（cat .env）当时宿主直接放行
+        with open(self.home / ".workbuddy" / "audit-log" / "2026-12-23.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"sessionId": WB_SID, "toolCallId": "call_2", "eventType": "file-safety.needs-approval",
+                                "decision": "approved"}) + "\n")
+        again = hostlog.load_sessions(self.home)["wb:" + WB_SID]
+        self.assertTrue(again.calls[1].approved)
+
+
+class MissingHomeTest(TempHome):
     def test_a_home_without_any_host_records_yields_nothing(self):
-        hostlog._CACHE.clear()
+        forget_in_process_cache()
         self.assertEqual(hostlog.load_sessions(Path("Z:/definitely-not-a-home")), {})
         self.assertEqual(hostlog.sources(Path("Z:/definitely-not-a-home")), [])
+        self.assertFalse((self.home / "cache").exists())                          # 什么都没解析：不建缓存文件
 
 
 if __name__ == "__main__":
