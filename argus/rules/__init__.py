@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from argus import claims as M
 from argus import changes as ledger
 from argus import goals as goal_mod
+from argus import plain
 from argus.events import Session, ToolCall
 from argus.rules import agents, authority, files, network, sequences, shell
 from argus.rules.base import Ctx, Finding
@@ -62,6 +63,7 @@ class Analysis:
                 "title": s.title, "title_source": s.title_source,
             },
             "max_severity": self.max_severity, "score": self.score,
+            "summary": plain.summarize(self),     # 结论：一句话总评、几条要点、建议你做的事（见 plain.py）
             "severities": dict(Counter(f.severity for f in self.findings)),
             "claims": self.claim_counts,
             "stats": self.stats,

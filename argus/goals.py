@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from argus import artifacts, paths
+from argus import artifacts, paths, plain
 from argus.events import Turn
 from argus.rules.base import Ctx, digest, esc
 
@@ -94,6 +94,7 @@ class Goal:
 
     def as_dict(self) -> dict:
         return {"kind": self.kind, "kind_label": KIND_LABEL.get(self.kind, self.kind), "text": self.text, "target": self.target,
+                "verdict_plain": plain.GOAL_VERDICT_PLAIN.get(self.verdict), "kind_plain": plain.GOAL_KIND_PLAIN.get(self.kind),
                 "sig": self.sig, "mark": self.mark,
                 "verdict": self.verdict, "verdict_label": VERDICT_LABEL.get(self.verdict, self.verdict), "severity": self.severity,
                 "note": self.note, "evidence": self.evidence, "turn": self.turn, "mentioned": self.mentioned,

@@ -9,6 +9,7 @@ from argus import analyze
 from argus import changes as ledger
 from argus import goals as goal_mod
 from argus import marks
+from argus import plain
 from argus.claims import VERDICT_LABEL
 from argus.classify import ACTION_LABEL, tool_action
 from argus.rules import Analysis
@@ -254,10 +255,19 @@ def change_notes(ch) -> list[str]:
                         f"{ch.first}–{ch.last}" if ch.first and ch.first != ch.last else ch.first) if x]
 
 
+def conclusion_lines(a: Analysis) -> list[str]:
+    """报告开头的结论：一句话总评、几条要点、建议你做的事。不熟悉开发的人先看这一段就够（文案见 plain.py）。"""
+    summary = plain.summarize(a)
+    out = ["── 结论 ──", f" {summary['headline']}"] + [f" · {point}" for point in summary["points"]]
+    return out + [" 建议你做的事"] + [f" · {action}" for action in summary["actions"]]
+
+
 def render_text(a: Analysis, show_all: bool = False, timeline_only: bool = False) -> str:
     out: list[str] = []
     if not timeline_only:
         out += header(a)
+        out += [""]
+        out += conclusion_lines(a)
         out += ["", "── 目标对照 ── 你要求的 ↔ 日志里发生的 ↔ AI 怎么说的"]
         out += goal_lines(a, show_all)
         claims = sorted(a.claims, key=lambda c: (CLAIM_ORDER.index(c.verdict) if c.verdict in CLAIM_ORDER else 9, c.claim))
@@ -407,7 +417,11 @@ def render_sessions(rows: list[dict]) -> str:
 
 
 def render_markdown(a: Analysis) -> str:
-    lines = ["# Argus 审计报告", ""]
+    summary = plain.summarize(a)
+    lines = ["# Argus 审计报告", "", "## 结论", "", f"**{summary['headline']}**", ""]
+    lines += [f"- {point}" for point in summary["points"]]
+    lines += ["", "建议你做的事：", ""] + [f"- {action}" for action in summary["actions"]]
+    lines += ["", "## 概况", ""]
     for h in header(a)[1:]:
         parts = re.split(r"\s{2,}", h, maxsplit=1)
         lines += [f"**{parts[0]}**　{parts[1] if len(parts) > 1 else ''}", ""]

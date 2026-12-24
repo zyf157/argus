@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from argus import paths, titles
+from argus import paths, plain, titles
 from argus.events import Event, Session, build_sessions, from_records
 from argus.rules import Analysis, analyze_session
 from argus.store import AuditLog
@@ -67,6 +67,7 @@ def session_summary(sid: str, analysis: Analysis) -> dict:
         "severities": dict(Counter(f.severity for f in analysis.findings)),
         "claims": analysis.claim_counts, "goals": analysis.goal_counts, "last_mode": s.last_mode, "modes": s.modes,
         "marks": analysis.mark_counts,
+        "headline": plain.headline(analysis)[0],       # 侧栏里的一句话状态（见 plain.py）
         "harness": s.harness, "harness_label": host_label(s.harness), "imported": s.imported,
         "history_turns": s.history_turns,       # 来自宿主记录的回合数：接入 hook 之前的历史（见 hostlog.attach_history）
         # 名称：智能体界面里的任务名称（title_source 是宿主 id），或首条指令（title_source 是 "prompt"）

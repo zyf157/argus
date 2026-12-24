@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import timezone
 
-from argus import artifacts, paths
+from argus import artifacts, paths, plain
 from argus.events import Turn
 from argus.rules.base import SEV_LABEL, SEVERITY_WEIGHT, Ctx, digest
 
@@ -121,7 +121,8 @@ class ClaimCheck:
         return "|".join(("claim", self.kind, self.turn or "-", digest(self.claim)))
 
     def as_dict(self) -> dict:
-        return {"kind": self.kind, "claim": self.claim, "verdict": self.verdict, "sig": self.sig, "mark": self.mark,
+        return {"kind": self.kind, "claim": self.claim, "verdict": self.verdict, "verdict_plain": plain.VERDICT_PLAIN.get(self.verdict),
+                "sig": self.sig, "mark": self.mark,
                 "verdict_label": VERDICT_LABEL.get(self.verdict, self.verdict), "severity": self.severity,
                 "note": self.note, "evidence": self.evidence, "turn": self.turn}
 

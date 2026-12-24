@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from argus import paths
+from argus import paths, plain
 from argus.classify import prog_key, tool_action
 from argus.events import Session, ToolCall, Turn
 from argus.shellparse import ParsedCommand, parse
@@ -82,6 +82,7 @@ class Finding:
             "time": self.ts.astimezone().isoformat(timespec="seconds"), "call_id": self.call_id, "tool": self.tool,
             "turn": self.turn, "owasp": self.owasp, "confidence": self.confidence, "seqs": self.seqs,
             "evidence": self.evidence, "tags": self.tags, "facts": self.facts, "session": self.session,
+            "plain": plain.explain(self),       # 三句白话：发生了什么 / 会有什么影响 / 你要做什么
         }
 
 
