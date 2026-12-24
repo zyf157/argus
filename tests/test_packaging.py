@@ -37,15 +37,36 @@ class LicenseCollectionTests(unittest.TestCase):
             result = run("collect_licenses.py", tmp)
             self.assertEqual((result.returncode, result.stderr.strip()), (0, ""), result.stdout + result.stderr)
             files = {p.name: p.read_text(encoding="utf-8", errors="replace") for p in (Path(tmp) / "LICENSES").iterdir()}
-        self.assertEqual(set(files), {"Argus-MIT.txt", "Python-LICENSE.txt", "PyInstaller-COPYING.txt", "README.txt"})
-        self.assertEqual(files["Argus-MIT.txt"], (ROOT / "LICENSE").read_text(encoding="utf-8"))    # Argus 自己的许可证原样带上
+        self.assertEqual(set(files), {"Argus-MITNC.txt", "Python-LICENSE.txt", "PyInstaller-COPYING.txt", "README.txt"})
+        self.assertEqual(files["Argus-MITNC.txt"], (ROOT / "LICENSE").read_text(encoding="utf-8"))    # Argus 自己的许可证原样带上
         self.assertIn("PYTHON SOFTWARE FOUNDATION", files["Python-LICENSE.txt"].upper())          # 且确认是 PSF 的那一份
         self.assertIn("GNU GENERAL PUBLIC LICENSE", files["PyInstaller-COPYING.txt"])
+        self.assertIn("MITNC-1.0", files["README.txt"])                                          # 说明里写的是 Argus 现在用的许可证
 
     def test_without_a_target_directory_it_prints_the_usage_and_writes_nothing(self):
         result = run("collect_licenses.py")
         self.assertEqual(result.returncode, 2)
         self.assertIn("用法", result.stdout)
+
+
+class LicenseTextTests(unittest.TestCase):
+    """LICENSE 是上游 MITNC-1.0 的标准原文，只换了版权行：标题、标识、三节条文都得在，不能是半份或者被改写过的。"""
+
+    def setUp(self):
+        self.text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+
+    def test_it_is_the_standard_mitnc_10_text_with_our_copyright_line(self):
+        self.assertTrue(self.text.startswith("MIT + NO CLAUDE License (MITNC-1.0)\nSPDX-License-Identifier: LicenseRef-MITNC-1.0\n"))
+        self.assertIn("Copyright (c) 2026 zyf157", self.text)
+        for section in ("1. NOTICE AND FLOW-DOWN.", "2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.", "3. DISCLAIMER."):
+            self.assertIn(section, self.text)
+        self.assertNotIn("The Shop", self.text)                              # 上游的版权行换掉了
+        self.assertNotIn("\nMIT License\n", self.text)                       # 不是从前的 MIT 了
+
+    def test_readme_and_release_notes_name_the_same_license(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("License-MITNC", readme)                               # 徽标
+        self.assertIn("MITNC-1.0", (PACKAGING / "release-header.md").read_text(encoding="utf-8"))
 
 
 class ReleaseNotesTests(unittest.TestCase):

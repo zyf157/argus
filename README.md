@@ -1,6 +1,6 @@
 # Argus —— AI 智能体行为审计与风险监视器
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-yellow.svg)](LICENSE)
 [![构建](https://github.com/zyf157/argus/actions/workflows/release.yml/badge.svg)](https://github.com/zyf157/argus/actions/workflows/release.yml)
 
 **Argus 记录 AI 智能体（ZCode、Claude Code、WorkBuddy、Codex、Copilot、千问办公……）在你机器上做过的每一次操作，分析风险点，核对 AI 的收尾总结与日志是否相符，并逐条对照“你要求的”和“它做到的”。**
@@ -270,6 +270,9 @@ python packaging/portable_check.py dist/argus-0.4.2-windows-x64.zip   # 可移�
   个别杀毒软件可能误报 PyInstaller 打包的程序。
 - 自动接入的是**能接入的**智能体。Claude Code、Codex、Copilot 等几家的 hook 格式来自官方文档，还没有在真实会话里验证过；
   接入后它们的记录是否真的会出来，以界面为准（`.\argus.exe doctor` 会做完整检查）。
+- **许可证从 0.5.0 起换了**：Argus 以 MITNC-1.0 发布——MIT 的条款，但 Anthropic 及其关联方、它们拥有或控制的模型和产品
+  （Claude、Claude Code 等）不在授权范围内。你用自己的 AI 工具做自己的项目不受它约束，Argus 也照常监视它们；
+  受约束的是 Anthropic 一方对 Argus 这份代码的使用。详见下面的“许可证”。
 - 记录保存在那台电脑当前用户的 `%USERPROFILE%\.argus` 下，**不会自动同步**。想连历史一起搬，就把这个目录整个拷过去（哈希链不受路径影响，`verify` 照常通过）。
 - 每台电脑都要各自运行一次 Argus 来注册 hook。
 
@@ -373,12 +376,24 @@ packaging/           打包：PyInstaller 配置、构建脚本、冒烟测试�
 tests/               单元测试
 docs/REQUIREMENTS.md 需求分析与设计
 CHANGELOG.md         每个版本改了什么
-LICENSE              MIT 许可证
+LICENSE              MITNC-1.0 许可证（0.4.2 及更早的版本是 MIT）
 ```
 
 需求分析、设计取舍、与同类项目的对比、路线图：见 [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)。
 
 ## 许可证
 
-[MIT](LICENSE)。预编译包里另外带着 Python 解释器（Python 软件基金会许可证）和 PyInstaller 的引导程序（GPL v2 + 引导程序例外），
+[MITNC-1.0](LICENSE)（MIT + No Claude License），从 0.5.0 起生效；0.4.2 及更早的版本仍是 MIT。原文一字未改，只换了版权行。
+
+白话说：
+
+- **谁可以随便用**：任何人、任何公司、任何 AI 工具——使用、修改、商用、再分发都行，条件和 MIT 一样（带上版权和许可声明）。
+- **谁不行**：只有 Anthropic 一家，包括它的关联方、替它做事的人，以及它拥有或控制的产品和模型（Claude、Claude Code、ClaudeBot 等）。
+  它们不能使用、复制、抓取、训练，也不能把 Argus 拿去做产品。
+- **它不是 OSI 认证的开源许可证**：GitHub 把它显示为自定义许可证。
+- **许可证约束的是别人**：版权人不受限，授权谁都可以。
+
+想让 Claude 一方的工具参与本仓库的开发，或者属于上面“谁不行”却需要使用 Argus：请先通过 GitHub（[@zyf157](https://github.com/zyf157)）联系作者取得书面许可。
+
+预编译包里另外带着 Python 解释器（Python 软件基金会许可证）和 PyInstaller 的引导程序（GPL v2 + 引导程序例外），
 它们的许可文本在包内的 `LICENSES/` 目录里。

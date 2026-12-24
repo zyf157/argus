@@ -1,6 +1,6 @@
 """把预编译包里带的外部组件的许可文本收进 dist/argus/LICENSES/。
 
-包里除了 Argus（MIT 许可证），还有 CPython（Python 软件基金会许可证）和 PyInstaller 的引导程序
+包里除了 Argus（MITNC-1.0 许可证），还有 CPython（Python 软件基金会许可证）和 PyInstaller 的引导程序
 （GPL v2 + 引导程序例外）。它们的许可条款要求再分发时附上许可文本，所以发布包里必须带着。
 哪一份找不到就直接报错退出：宁可构建失败，也不发一个不合规的包。
 
@@ -15,7 +15,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = "PYTHON SOFTWARE FOUNDATION"
 
-NOTICE = """这个目录里是预编译包自带的第三方组件的许可文本。Argus 本身以 MIT 许可证发布（Argus-MIT.txt）。
+NOTICE = """这个目录里是预编译包自带的第三方组件的许可文本。Argus 本身以 MITNC-1.0 许可证发布（Argus-MITNC.txt）：
+和 MIT 一样可以自由使用、修改、商用，唯独 Anthropic 及其关联方、它们拥有或控制的模型和产品不在授权范围内。
 
 Python-LICENSE.txt       CPython —— Python 软件基金会许可证（PSF License Version 2.0）。
                          Windows / macOS 上的 CPython 发行版还带有或链接了别的第三方组件（例如 OpenSSL、libffi、
@@ -24,7 +25,7 @@ PyInstaller-COPYING.txt  PyInstaller 的引导程序和加载模块 —— GPL v
                          用 PyInstaller 打包出来的程序可以按它自己的许可证分发。
 
 The files in this directory are the license texts of third-party components bundled with the prebuilt
-package. Argus itself is released under the MIT License (Argus-MIT.txt).
+package. Argus itself is released under the MIT + No Claude License, MITNC-1.0 (Argus-MITNC.txt).
 """
 
 
@@ -74,7 +75,7 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
     target = Path(argv[1]).resolve() / "LICENSES"
-    sources = {"Argus-MIT.txt": ROOT / "LICENSE", "Python-LICENSE.txt": python_license(),
+    sources = {"Argus-MITNC.txt": ROOT / "LICENSE", "Python-LICENSE.txt": python_license(),
                "PyInstaller-COPYING.txt": pyinstaller_license()}
     missing = [name for name, path in sources.items() if path is None or not Path(path).is_file()]
     if missing:

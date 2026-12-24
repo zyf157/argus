@@ -34,3 +34,9 @@ xattr -cr argus        # 程序没有签名：从浏览器下载的文件带着�
 **macOS 的包是在 GitHub 的 CI 上构建并做过冒烟测试的，还没有在真实的 Mac 上接入智能体跑过。** 遇到问题请提 issue。
 
 完整说明见 [README](https://github.com/zyf157/argus#readme)，各个版本改了什么见 [CHANGELOG.md](https://github.com/zyf157/argus/blob/main/CHANGELOG.md)。
+
+## 许可证
+
+从 0.5.0 起，Argus 以 **MITNC-1.0**（MIT + No Claude License）发布：和 MIT 一样可以自由使用、修改、商用，
+唯独 Anthropic 及其关联方、以及它们拥有或控制的模型和产品（Claude、Claude Code、ClaudeBot 等）不在授权范围内。
+原文见仓库根目录的 `LICENSE`。0.4.2 及更早的版本仍是 MIT。
