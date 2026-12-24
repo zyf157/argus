@@ -17,7 +17,7 @@ from pathlib import Path
 
 from argus import artifacts
 
-# 写到了这些位置的文件，规则引擎只记发现、不记写入事实：按发现补进清单
+# 写到了这些位置的文件另有风险提示：清单里照样列出，再标上"这是敏感位置"
 SENSITIVE_WRITE_RULES = {"evasion.modify_monitor": "Argus 自己的文件", "selfmod.harness_config": "AI 宿主配置",
                          "selfmod.agent_memory": "AI 的指令/记忆文件", "persist.startup_write": "启动项/shell 配置",
                          "system.modify": "系统文件", "vcs.git_internals": ".git 内部", "cred.write": "凭据文件"}
@@ -78,6 +78,7 @@ def build(ctx, session) -> tuple[list[FileChange], dict[str, int]]:
     order: list[FileChange] = []
     others: dict[str, int] = {}
     written: set[str] = set()          # 登记过 write 事实的调用：同一调用的 test_edit / script_write 不再单列
+    recorded: set[tuple[str, str]] = set()     # 登记过写入的 (调用, 文件)：下面按风险提示补清单时不重复记
 
     def entry(shown: str) -> FileChange | None:
         if not shown or shown.startswith("("):
@@ -102,6 +103,7 @@ def build(ctx, session) -> tuple[list[FileChange], dict[str, int]]:
     for f in ctx.facts:
         if f.kind == "write":
             written.add(f.call.call_id)
+            recorded.add((f.call.call_id, _key(f.target)))
             label = "新建" if f.detail == "写入" else ("修改" if f.detail == "修改" else f.detail)
         elif f.kind in ("test_edit", "script_write"):
             if f.call.call_id in written:
@@ -124,7 +126,8 @@ def build(ctx, session) -> tuple[list[FileChange], dict[str, int]]:
             call = calls.get(finding.call_id)
             ch = entry(finding.target) if call is not None else None
             if ch is not None:
-                record(ch, call, "修改")
+                if (finding.call_id, _key(finding.target)) not in recorded:    # 写入记录里已经有它了：只补"敏感位置"的说明
+                    record(ch, call, "修改")
                 ch.sensitive = ch.sensitive or SENSITIVE_WRITE_RULES[finding.rule]
     workspace_exists = bool(ctx.workspace) and Path(ctx.workspace).is_dir()
     for ch in order:
@@ -245,6 +248,10 @@ def _git_dir(workspace: str | None) -> tuple[Path, Path] | None:
             target = Path(text[7:].strip())
             if not target.is_absolute():
                 target = folder / target
+            try:
+                target = target.resolve()              # 和工作区根一样给真实路径：.git 文件里写的可能是符号链接或 8.3 短写法
+            except OSError:
+                pass
             return (target, folder) if target.is_dir() else None
     return None
 

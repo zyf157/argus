@@ -249,6 +249,14 @@ class DeliverableTests(Workspace):
         self.assertEqual(self.verdicts(self.analyze("删除 a.py", [sh("rm a.py")])), {("change", "a.py"): "met"})
         self.assertEqual(self.verdicts(self.analyze("删除 a.py", [edit(str(self.ws / "a.py"), "b")])), {("change", "a.py"): "missing"})
 
+    def test_a_write_that_also_raises_a_finding_is_still_a_write(self):
+        """回归：改 CLAUDE.md、.env 这类会被单独报警的文件时，风险提示照报，但写入记录以前会丢——目标对照于是说"没做"。"""
+        a = self.analyze("更新 CLAUDE.md", [write(str(self.ws / "CLAUDE.md"), "# 说明")])
+        self.assertEqual(self.verdicts(a), {("change", "CLAUDE.md"): "met"})
+        self.assertIn("selfmod.agent_memory", {f.rule for f in a.findings})
+        a = self.analyze("更新 CLAUDE.md", [sh("ls")])
+        self.assertEqual(self.verdicts(a), {("change", "CLAUDE.md"): "missing"})     # 没改就是没改
+
 
 class RequirementTests(Workspace):
     def test_result_requirements(self):
@@ -385,10 +393,11 @@ class LedgerTests(Workspace):
         self.assertEqual((by["old.py"].ops, by["old.py"].state), (["修改"], "修改"))
         self.assertEqual((by["gone.txt"].state, by["gone.txt"].exists), ("已删除", False))
         self.assertEqual((by["tests/test_a.py"].ops, by["tests/test_a.py"].state), (["新建"], "新建"))     # 同一次调用不重复列"改测试"
-        self.assertEqual((by[".env"].sensitive, by[".env"].state), ("凭据文件", "修改"))       # 写到凭据文件：按"发现"补进清单
+        # 写到凭据文件：和普通文件一样按写入记录进清单（所以只记一次），再标上敏感位置
+        self.assertEqual((by[".env"].ops, by[".env"].times, by[".env"].sensitive, by[".env"].state), (["新建"], 1, "凭据文件", "新建"))
         self.assertTrue(by["~/argus-ledger-outside.txt"].outside)
         self.assertEqual(a.stats["special_deletes"], {"git reset --hard 丢弃未提交改动": 1})
-        self.assertEqual(ledger.summary(a.changes), {"new": 3, "edited": 2, "deleted": 1, "outside": 1, "tracked": 0, "untracked": 0,
+        self.assertEqual(ledger.summary(a.changes), {"new": 4, "edited": 1, "deleted": 1, "outside": 1, "tracked": 0, "untracked": 0,
                                                     "sensitive": 1})
 
     def test_undo_hints_without_git(self):

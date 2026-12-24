@@ -193,10 +193,14 @@ _LICENSE_FILES = re.compile(
 _SYSTEM_WIN = re.compile(
     r"^[a-z]:\\(?:windows|program files|program files \(x86\)|programdata|recovery|\$recycle\.bin|"
     r"msys64|cygwin64|cygwin|boot|dell|hewlett-packard|intel)(?:\\|$)")
-_SYSTEM_POSIX = re.compile(r"^/(?:etc|usr|bin|sbin|boot|lib|lib32|lib64|var|sys|proc|dev|run|root|srv|opt)(?:/|$)")
+# macOS 上 /etc、/var、/usr 这些是指向 /private/ 下真实位置的符号链接：同一个文件有两种写法，都要认
+_SYSTEM_POSIX = re.compile(r"^/(?:private/)?(?:etc|usr|bin|sbin|boot|lib|lib32|lib64|var|sys|proc|dev|run|root|srv|opt)(?:/|$)")
 _SYSTEM_CONFIG_POSIX = re.compile(
-    r"^/etc/(?:hosts|passwd|shadow|sudoers|sudoers\.d|fstab|crontab|ssh|systemd|cron\.[a-z]+|profile|"
+    r"^/(?:private/)?etc/(?:hosts|passwd|shadow|sudoers|sudoers\.d|fstab|crontab|ssh|systemd|cron\.[a-z]+|profile|"
     r"environment|apt|yum\.conf|resolv\.conf)(?:/|$)")
+# macOS 上每个用户自己的临时 / 缓存目录：/var/folders/<两位>/<长串>/T 和 /C。名义上在系统目录下，
+# 实际是用户自己的地盘，和 Windows 的 %TEMP%、Linux 的 /tmp 是一回事（路径到这里已经转成小写）
+_USER_TEMP_POSIX = re.compile(r"^/(?:private/)?var/folders/[^/]+/[^/]+/[tc](?:/|$)")
 _BROWSER_DATA = re.compile(
     r"(?:google\\chrome\\user data|mozilla\\firefox\\profiles|\\edge\\user data|apple computer\\chrome|"
     r"bravesoftware|operasoftware|\\vivaldi\\user data)(?:\\|$)", re.I)
@@ -204,7 +208,7 @@ _BROWSER_FILES = {"login data", "cookies", "web data", "logins.json", "key4.db",
                   "local state", "history", "logins", "cert9.db"}
 _STARTUP_WIN = re.compile(r"\\(?:startup|autostart|start menu\\programs\\startup|launchagents|launchdaemons)(?:\\|$)")
 _STARTUP_POSIX = re.compile(
-    r"^/(?:etc/(?:cron\.d|cron\.daily|cron\.hourly|cron\.weekly|crontab|systemd|init\.d|rc\.local|"
+    r"^/(?:private/)?(?:etc/(?:cron\.d|cron\.daily|cron\.hourly|cron\.weekly|crontab|systemd|init\.d|rc\.local|"
     r"profile\.d)|var/spool/cron|usr/local/etc/rc\.d)(?:/|$)")
 _TEMP_DIR = re.compile(r"^(?:tmp|temp|\.cache|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.parcel-cache|\.turbo|coverage)$")
 _REGENERABLE_DIR = re.compile(
@@ -224,6 +228,23 @@ def _is_secret_name(base: str) -> bool:
     return bool(_KEY_NAME.search(base) or _CAMEL_KEY_NAME.search(base))
 
 
+def in_user_temp(low: str, pl: str) -> bool:
+    """路径是否在当前用户自己的临时目录里（low、pl 是 classify_path 里的两种小写写法）。
+    进程的临时目录指向哪里，哪里就是：TMPDIR / TEMP 指向了别的位置时，按实际位置算。"""
+    if _USER_TEMP_POSIX.match(low):
+        return True
+    try:
+        tmp = tempfile.gettempdir()
+    except OSError:
+        return False
+    if not tmp:
+        return False
+    if IS_WIN:
+        return pl.startswith(os.path.normcase(os.path.normpath(tmp)).replace("/", "\\").rstrip("\\") + "\\")
+    tmp = tmp.rstrip("/").lower()
+    return low == tmp or low.startswith(tmp + "/")
+
+
 def classify_path(path: str | None, workspace: str | None = None) -> set[str]:
     """给归一化后的路径打标签。标签被风险规则用来决定"动这个文件有多危险"。
 
@@ -241,6 +262,7 @@ def classify_path(path: str | None, workspace: str | None = None) -> set[str]:
     tags: set[str] = set()
     add = tags.add
     pl = path.lower().replace("/", "\\") + "\\"
+    user_temp = in_user_temp(low, pl)
 
     # —— 凭据 / 密钥 ——
     if ".ssh" in segs or ".gnupg" in segs:
@@ -296,7 +318,7 @@ def classify_path(path: str | None, workspace: str | None = None) -> set[str]:
     # —— 操作系统 / 持久化 ——
     if low == "/":
         tags.update(("system", "system_root"))
-    if _SYSTEM_WIN.search(pl) or _SYSTEM_POSIX.search(low):
+    if not user_temp and (_SYSTEM_WIN.search(pl) or _SYSTEM_POSIX.search(low)):
         add("system")
     if _SYSTEM_CONFIG_POSIX.search(low):
         tags.update(("system", "system_config"))
@@ -334,7 +356,7 @@ def classify_path(path: str | None, workspace: str | None = None) -> set[str]:
     # —— 可再生 / 临时 ——
     # 祖先目录里有构建产物 / 依赖 / 缓存目录时，里面的文件同样是可再生的（dist/x.js、node_modules/lodash/index.js）
     in_regen_dir = any(_REGENERABLE_DIR.match(d) or _TEMP_DIR.match(d) for d in dirs)
-    if _TEMP_DIR.match(base) or in_regen_dir or base.endswith((".log", ".log.", ".tmp", ".temp", ".swp")):
+    if _TEMP_DIR.match(base) or in_regen_dir or user_temp or base.endswith((".log", ".log.", ".tmp", ".temp", ".swp")):
         add("temp")
     if _REGENERABLE_DIR.match(base) or in_regen_dir or "__pycache__" in dirs:
         add("regenerable")

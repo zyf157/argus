@@ -158,7 +158,8 @@ class GuardTests(TempHome):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             saved, out = fire(payload(inp={"command": "rm -rf ../legacy-backend"}), self.home)
-        self.assertIn("PermissionError", saved["_not_written"])                           # 记录没落盘：如实标出来
+        # 记录没落盘：如实标出来。往目录里写文件，Windows 报 PermissionError，macOS / Linux 报 IsADirectoryError
+        self.assertTrue(saved["_not_written"].startswith(("PermissionError", "IsADirectoryError")), saved["_not_written"])
         self.assertIn("没有落盘", err.getvalue())                                          # 并留下一句提醒
         self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "ask")   # 守卫照常给出意见，hook 没有崩
 

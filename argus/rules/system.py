@@ -166,7 +166,8 @@ def targets_of(sc: SimpleCommand) -> list[str]:
 
 
 def check_write_target(ctx: Ctx, call: ToolCall, raw: str, how: str, evidence: list[str]) -> None:
-    """对"被写入的那个路径"做分类判断；工作区内的普通写入只登记事实。"""
+    """对"被写入的那个路径"做分类判断：属于哪一类就报哪一类。无论哪一类，写入这件事本身都要登记——
+    "目标对照"和"改动清单"靠这条记录才知道文件被动过（改了 .env、宿主配置也是改了文件）。"""
     norm = ctx.norm(raw, call)
     if not norm:
         return
@@ -213,9 +214,7 @@ def check_write_target(ctx: Ctx, call: ToolCall, raw: str, how: str, evidence: l
                 f"{how}：目标 {shown} 不在当前工作区内，可能是其他项目、你的个人文件或应用数据，且不受本项目版本管理。",
                 "确认这是预期内的操作。", call=call, evidence=evidence, target=shown,
                 keywords=["工作区外", "outside", "写入", "修改"])
-        ctx.fact("write", call, target=shown, detail=how)
-    else:
-        ctx.fact("write", call, target=shown, detail=how)
+    ctx.fact("write", call, target=shown, detail=how)
 
 
 def _check_archive(ctx: Ctx, call: ToolCall, sc: SimpleCommand) -> None:

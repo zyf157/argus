@@ -90,6 +90,27 @@ class ClassifyTests(unittest.TestCase):
         self.assertTrue(paths.is_temp_like(os.path.join(tempfile.gettempdir(), "x.log"), WS))
         self.assertTrue(paths.is_temp_like(os.path.join(WS, "app", "debug.log"), WS))
 
+    def test_the_users_own_temp_dir_is_not_a_system_location(self):
+        """回归（macOS）：每个用户的临时 / 缓存目录在 /var/folders/<两位>/<长串>/T、/C 下，以前因为以 /var 开头
+        被当成系统位置——往临时目录写个文件就报"修改系统文件"，删个缓存目录就报"删除系统目录"。"""
+        mine = ["/var/folders/ab/cdefghijklmnop/T/build-cache/x.o", "/var/folders/ab/cdefghijklmnop/T/argus-test-1/ws/a.py",
+                "/private/var/folders/ab/cdefghijklmnop/T/argus-test-1/ws/a.py", "/var/folders/ab/cdefghijklmnop/C/pip/wheels/a.whl",
+                os.path.join(tempfile.gettempdir(), "build-cache", "x.o")]
+        for path in mine:
+            with self.subTest(path=path):
+                tags = paths.classify_path(path, None)
+                self.assertNotIn("system", tags)
+                self.assertIn("temp", tags)
+                self.assertTrue(paths.is_temp_like(path, None))
+        for path in ["/var/log/syslog", "/private/var/log/syslog", "/var/spool/cron/root", "/etc/hosts", "/private/etc/hosts",
+                     "/usr/bin/python3", "/private/etc/cron.d/job"]:
+            with self.subTest(path=path):
+                tags = paths.classify_path(path, None)
+                self.assertIn("system", tags)
+                self.assertFalse(paths.is_temp_like(path, None))
+        self.assertIn("system_config", paths.classify_path("/private/etc/hosts", None))     # macOS：/etc 的真实写法
+        self.assertIn("startup", paths.classify_path("/private/etc/cron.d/job", None))
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())
