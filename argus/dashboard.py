@@ -50,6 +50,7 @@ class State:
 
     def __init__(self, data_dir=None, hostlogs: bool | None = None, home=None):
         self.data_dir = Path(data_dir) if data_dir else paths.data_dir()
+        self.log = AuditLog(self.data_dir)
         # 宿主本地会话记录只在看默认数据目录时并入：指定了数据目录（演示 / 测试 / 另一份日志）就只看那一份
         self.hostlogs = (data_dir is None) if hostlogs is None else hostlogs
         self.home = home
@@ -135,8 +136,9 @@ class State:
             self._busy.release()
 
     def _reload(self, stamp: tuple) -> None:
-        log = AuditLog(self.data_dir)
-        events = from_records(log.read_all())
+        # 日志对象一直用同一个：它记得每个文件读到哪里，没变的部分不重新解析、不重新算哈希
+        records = self.log.read_all()
+        events = from_records(records)
         sessions = build_sessions(events)
         if self.hostlogs:
             try:
@@ -160,7 +162,7 @@ class State:
             cache[sid] = (len(session.events), analyses[sid])
         self._stamp, self._cache = stamp, cache
         self.sessions, self.analyses, self.events = sessions, analyses, events
-        self.integrity = log.verify()
+        self.integrity = self.log.verify(records)
 
     def overview(self) -> dict:
         self.refresh()

@@ -16,6 +16,9 @@ log.recovered 记录（记下残行的长度、前缀和哈希）。这样一次
 它能发现什么：篡改已有记录、删除中间记录（seq 断档 + 链断）、截断、重排。
 它不能发现什么：拥有写权限的攻击者把整条链从头重算一遍。要抵御这种，需要把链头
 定期"锚定"到 AI 够不着的地方（见 docs/REQUIREMENTS.md 的路线图）。
+
+读的时候每个文件记住已经读过的部分（见 _FileState）：下次只解析新追加的字节。
+靠不靠得住不取决于修改时间——已读前缀每次都重新算一遍 SHA-256，对得上才复用。
 """
 from __future__ import annotations
 
@@ -34,6 +37,7 @@ from argus import paths
 IS_WIN = sys.platform == "win32"
 GENESIS = "0" * 64
 _EVENT_FILE = re.compile(r"^events-\d{4}-\d{2}-\d{2}\.jsonl$")
+_CACHE_MAX_RECORDS = 300_000      # 记住的记录超过这个数就不再记（占内存），每次全量解析
 
 
 def now_iso() -> str:
@@ -60,6 +64,64 @@ def _explained_by_recovery(lines: list[bytes], index: int) -> bool:
         return json.loads(lines[index].decode("utf-8")).get("event") == RECOVERY_EVENT
     except (ValueError, UnicodeDecodeError, AttributeError):
         return False
+
+
+def _sha(data) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+def _hash_of(rec: dict) -> str:
+    """这条记录自带的哈希值，按内容重算出来应该是多少（verify 用）。"""
+    return record_hash(rec.get("prev", ""), {k: v for k, v in rec.items() if k != "hash"})
+
+
+def _parse_lines(name: str, data: bytes, first_line: int) -> tuple[list[dict], list[str]]:
+    """解析 data 里的行（每行都以换行结尾）。返回 (记录, 坏行的说明)，行号从 first_line + 1 数起。"""
+    records: list[dict] = []
+    errors: list[str] = []
+    lines = data.split(b"\n")
+    lines.pop()                      # 最后一段：data 以换行结尾，这里是空串
+    for i, raw in enumerate(lines):
+        if not raw.strip():
+            continue
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+            if not isinstance(rec, dict):
+                raise ValueError("不是 JSON 对象")
+        except (ValueError, UnicodeDecodeError) as exc:
+            if _explained_by_recovery(lines, i + 1):
+                continue             # 紧跟着 log.recovered 的半行：写入方已经留证说明
+            errors.append(f"{name}:{first_line + i + 1} 无法解析：{exc}")
+            continue
+        records.append(rec)
+    return records, errors
+
+
+def _parse_tail(raw: bytes) -> dict | None:
+    """文件末尾没写完的最后一行（不带换行）：已经完整就当一条记录，还不完整就当它还在写。"""
+    if not raw.strip():
+        return None
+    try:
+        rec = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+class _FileState:
+    """一个日志文件已经读过的部分：到最后一个换行为止的字节数、这段字节的 SHA-256、解析结果。
+    下次重读时前缀的摘要对得上，就只解析这之后追加的字节。
+
+    by_id：id(记录) → [记录本身, 重算出的哈希]。verify 第一次用到某条记录时才把哈希算出来并记在这里；
+    对象还是同一个（[0] is 记录）才能用记下的值。"""
+    __slots__ = ("size", "lines", "digest", "records", "errors", "by_id")
+
+    def __init__(self, size: int = 0, lines: int = 0, digest: bytes = b"", records: list | None = None,
+                 errors: list | None = None, by_id: dict | None = None):
+        self.size, self.lines, self.digest = size, lines, digest
+        self.records: list[dict] = records or []
+        self.errors: list[str] = errors or []
+        self.by_id: dict[int, list] = by_id or {}
 
 
 @contextmanager
@@ -124,6 +186,7 @@ class AuditLog:
         self.data_dir = Path(data_dir) if data_dir else paths.data_dir()
         self.log_dir = self.data_dir / "log"
         self.read_errors: list[str] = []
+        self._files: dict[str, _FileState] = {}       # 已经读过的部分，按文件名记（见 _FileState）
 
     # ---- 写 ----
     def append(self, body: dict) -> dict:
@@ -207,23 +270,25 @@ class AuditLog:
             os.close(fd)
 
     def head(self) -> tuple[int, str]:
-        """链头：最后一条完整记录的 (seq, hash)。写入时在锁内调用。"""
+        """链头：最后一条完整记录的 (seq, hash)。写入时在锁内调用。
+        文件末尾要是有一行不是记录的东西（解析不了、不是对象、缺 seq 或 hash），跳过它往前找：
+        写入不能因此中断，那一行由 verify 报出来。"""
         for path in sorted(self.event_files(), reverse=True):
-            line = self._last_complete_line(path)
-            if line is None:
-                continue
-            try:
-                rec = json.loads(line)
-                return int(rec.get("seq", 0)), str(rec.get("hash", GENESIS))
-            except (ValueError, TypeError):
-                continue
+            for line in self._tail_lines(path):
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and isinstance(rec.get("seq"), int) and isinstance(rec.get("hash"), str):
+                    return rec["seq"], rec["hash"]
         return 0, GENESIS
 
     @staticmethod
-    def _last_complete_line(path: Path) -> str | None:
+    def _tail_lines(path: Path, want: int = 8):
+        """文件末尾最后几行完整的行（不含没写完的残行），从最后一行往前。"""
         size = path.stat().st_size
         if size == 0:
-            return None
+            return
         with open(path, "rb") as f:
             if size <= 65536:
                 data = f.read()
@@ -232,10 +297,13 @@ class AuditLog:
                 data = b"\n" + f.read()
         lines = data.split(b"\n")
         lines.pop()  # 丢掉最后一段：要么为空，要么是没写完的残行
+        got = 0
         for raw in reversed(lines):
             if raw.strip():
-                return raw.decode("utf-8", "replace")
-        return None
+                yield raw.decode("utf-8", "replace")
+                got += 1
+                if got >= want:
+                    return
 
     # ---- 读 ----
     def event_files(self) -> list[Path]:
@@ -243,31 +311,92 @@ class AuditLog:
             return []
         return sorted(p for p in self.log_dir.iterdir() if _EVENT_FILE.match(p.name))
 
-    def read_all(self) -> list[dict]:
-        """读取全部事件记录，按 seq 排序。坏行记入 read_errors，不中断。"""
-        records: list[dict] = []
-        self.read_errors = []
+    def _all_files(self) -> list[Path]:
         files: list[Path] = []
         if self.log_dir.is_dir():
             files = self.event_files() + sorted(self.log_dir.glob("unlocked-*.jsonl"))
-        for path in files:
-            with open(path, "rb") as f:
-                lines = f.readlines()
-            for no, raw in enumerate(lines, 1):
-                if not raw.strip():
-                    continue
-                try:
-                    records.append(json.loads(raw.decode("utf-8")))
-                except (ValueError, UnicodeDecodeError) as exc:
-                    if not raw.endswith(b"\n"):
-                        continue     # 文件末尾没换行：正在写入或刚刚崩溃；下次写入会补一条恢复记录
-                    if _explained_by_recovery(lines, no):
-                        continue     # 紧跟着 log.recovered 的半行：写入方已经留证说明
-                    self.read_errors.append(f"{path.name}:{no} 无法解析：{exc}")
+        return files
+
+    def _load_file(self, path: Path) -> tuple[_FileState, dict | None]:
+        """读完一个文件：能复用的前缀复用，只解析新追加的字节。返回 (这个文件的读法, 末尾没换行的那行)。
+        返回的 _FileState 是新对象：上一次读到的列表还有人拿着，不能就地往里加。"""
+        key = os.path.normcase(str(path))
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:        # 列出文件之后、读之前被删了：当作不存在
+            self._files.pop(key, None)
+            return _FileState(), None
+        old = self._files.get(key)
+        if old is not None and len(data) >= old.size and _sha(memoryview(data)[: old.size]) == old.digest:
+            state = _FileState(old.size, old.lines, old.digest, old.records, old.errors, old.by_id)
+            added = data[old.size:]         # 只拷贝新追加的部分
+        else:                            # 第一次读，或者前面的内容变了（被改、被截、被换）
+            state = _FileState()
+            added = data
+        cut = added.rfind(b"\n") + 1     # 到最后一个换行为止的字节才是完整的行
+        if cut:
+            records, errors = _parse_lines(path.name, added[:cut], state.lines)
+            state.size += cut
+            state.digest = _sha(memoryview(data)[: state.size])
+            state.lines += added.count(b"\n")
+            state.records = state.records + records
+            state.errors = state.errors + errors
+            for r in records:            # by_id 只增不改：新旧两份状态共用同一个字典
+                state.by_id[id(r)] = [r, None]
+        return state, _parse_tail(added[cut:])
+
+    def read_all(self) -> list[dict]:
+        """读取全部事件记录，按 seq 排序。坏行记入 read_errors，不中断。
+
+        已经读过的部分不重新解析（见 _FileState）；前面读过的内容只要有一个字节不同就整个文件重来。"""
+        records: list[dict] = []
+        errors: list[str] = []
+        files: dict[str, _FileState] = {}
+        total = 0
+        for path in self._all_files():
+            state, tail = self._load_file(path)
+            files[os.path.normcase(str(path))] = state
+            records.extend(state.records)
+            errors.extend(state.errors)
+            total += len(state.records)
+            if tail is not None:
+                records.append(tail)
+        self._files = files if total <= _CACHE_MAX_RECORDS else {}
+        self.read_errors = errors
         records.sort(key=lambda r: r.get("seq", 0) if isinstance(r.get("seq"), int) and r.get("seq", 0) >= 0 else 10 ** 12)
         return records
 
-    def verify(self) -> VerifyResult:
+    def read_session(self, sid: str) -> list[dict]:
+        """只读某一个会话的记录，按 seq 排序。回合结束告警用：不必把整本日志解析一遍。
+        先按字节找出含这个会话 ID 的地方，只把它所在的那一行拿来解析。"""
+        needle = b'"session":' + json.dumps(str(sid), ensure_ascii=False).encode("utf-8")
+        out: list[dict] = []
+        self.read_errors = []
+        for path in self._all_files():
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                continue
+            pos = data.find(needle)
+            while pos >= 0:
+                begin = data.rfind(b"\n", 0, pos) + 1          # 这一行从哪里开始
+                end = data.find(b"\n", pos)                     # 到哪里结束；-1 表示文件末尾没有换行
+                raw = data[begin:] if end < 0 else data[begin:end]
+                try:
+                    rec = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError) as exc:
+                    if end >= 0:                                # 最后一行没写完：正在写入或刚崩溃，不算错
+                        self.read_errors.append(f"{path.name}:{data.count(b'\n', 0, begin) + 1} 无法解析：{exc}")
+                else:
+                    if isinstance(rec, dict) and rec.get("session") == sid:      # 嵌套数据里长得像的不算
+                        out.append(rec)
+                pos = -1 if end < 0 else data.find(needle, end + 1)
+        out.sort(key=lambda r: r.get("seq", 0) if isinstance(r.get("seq"), int) and r.get("seq", 0) >= 0 else 10 ** 12)
+        return out
+
+    def verify(self, records: list[dict] | None = None) -> VerifyResult:
+        """校验整条链。records 是 read_all() 刚返回的那份记录：传进来就不用再读一遍；
+        其中这次读取时复用了的部分，哈希也不用重算（前缀的摘要已经对过了）。"""
         res = VerifyResult()
         for path in self.log_dir.glob("unlocked-*.jsonl") if self.log_dir.is_dir() else []:
             if path.stat().st_size:
@@ -275,12 +404,16 @@ class AuditLog:
         if res.unchained_files:
             res.ok = False
             res.errors.append("存在未进链的兜底写入：" + ", ".join(res.unchained_files))
-        records = self.read_all()
+        if records is None:
+            records = self.read_all()
         res.errors.extend(self.read_errors)
         if self.read_errors:
             res.ok = False
         prev_hash = GENESIS
         prev_seq = 0
+        known: dict[int, list] = {}
+        for st in self._files.values():
+            known.update(st.by_id)
         for rec in records:
             if rec.get("_unchained"):
                 continue
@@ -291,8 +424,14 @@ class AuditLog:
                 res.ok = False
                 res.errors.append(f"记录缺少 seq：{canonical(rec)[:120]}")
                 continue
-            body = {k: v for k, v in rec.items() if k != "hash"}
-            if record_hash(rec.get("prev", ""), body) != stored:
+            hit = known.get(id(rec))
+            if hit is not None and hit[0] is rec:      # 这次读取复用了的记录：算过一次就记在 by_id 里
+                if hit[1] is None:
+                    hit[1] = _hash_of(rec)
+                computed = hit[1]
+            else:
+                computed = _hash_of(rec)
+            if computed != stored:
                 res.ok = False
                 res.errors.append(f"#{seq} 哈希不匹配：记录内容被改动或伪造")
             if rec.get("prev") != prev_hash:

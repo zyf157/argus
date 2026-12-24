@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import unittest
@@ -135,6 +136,131 @@ class StoreChainTests(TempHome):
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(forged) + "\n")
         self.assertFalse(log.verify().ok)
+
+
+class IncrementalReadTests(TempHome):
+    """重读时复用已经读过的部分：结果必须和整个文件重来一遍完全一样，前面的内容被动过也必须发现。"""
+
+    def test_rereading_only_parses_what_was_appended(self):
+        log = AuditLog(self.home)
+        for i in range(3):
+            log.append(body(i))
+        first = log.read_all()
+        for i in range(3, 5):
+            log.append(body(i))
+        second = log.read_all()
+        self.assertEqual([r["seq"] for r in second], [1, 2, 3, 4, 5])
+        self.assertTrue(all(a is b for a, b in zip(first, second)))     # 前三条是上次解析好的那几个对象
+        self.assertEqual(log.read_errors, [])
+
+    def test_editing_an_earlier_line_is_noticed_even_when_size_and_mtime_match(self):
+        log = AuditLog(self.home)
+        for i in range(4):
+            log.append(body(i))
+        self.assertTrue(log.verify(log.read_all()).ok)
+        path = log.event_files()[0]
+        st = path.stat()
+        raw = path.read_bytes()
+        self.assertEqual(raw.count(b'"data":{"n":1}'), 1)
+        path.write_bytes(raw.replace(b'"data":{"n":1}', b'"data":{"n":7}'))   # 长度不变
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))             # 修改时间也还原
+        records = log.read_all()
+        self.assertEqual(records[1]["data"]["n"], 7)                    # 读到的是改动后的内容，不是缓存里的旧记录
+        v = log.verify(records)
+        self.assertFalse(v.ok)
+        self.assertTrue(any(e.startswith("#2 哈希不匹配") for e in v.errors), v.errors)
+        self.assertEqual(v.as_dict(), AuditLog(self.home).verify().as_dict())   # 和冷读一遍的结论相同
+
+    def test_truncating_and_deleting_a_file(self):
+        log = AuditLog(self.home)
+        for i in range(4):
+            log.append(body(i))
+        self.assertEqual(len(log.read_all()), 4)
+        path = log.event_files()[0]
+        lines = path.read_bytes().split(b"\n")
+        path.write_bytes(b"\n".join(lines[:2]) + b"\n")                 # 截掉后两条
+        self.assertEqual([r["seq"] for r in log.read_all()], [1, 2])
+        self.assertTrue(log.verify(log.read_all()).ok)
+        path.unlink()
+        self.assertEqual(log.read_all(), [])
+        self.assertTrue(log.verify().ok)
+        self.assertEqual(len(log.append(body(9))["hash"]), 64)          # 文件删了照样能继续写
+        self.assertEqual([r["seq"] for r in log.read_all()], [1])
+
+    def test_verify_result_is_the_same_as_a_cold_read(self):
+        log = AuditLog(self.home)
+        for i in range(6):
+            log.append(body(i, session=f"s{i % 2}"))
+            records = log.read_all()
+        warm = log.verify(records).as_dict()
+        cold = AuditLog(self.home).verify().as_dict()
+        self.assertEqual(warm, cold)
+        log.append(body(99, session="s1"))
+        self.assertEqual(log.verify(log.read_all()).as_dict(), AuditLog(self.home).verify().as_dict())
+
+    def test_verify_with_records_does_not_read_the_log_again(self):
+        log = AuditLog(self.home)
+        log.append(body(1))
+        records = log.read_all()
+        original = log.read_all
+
+        def nope():                                                       # pragma: no cover
+            raise AssertionError("已经把记录传进来了，不该再读一遍")
+
+        log.read_all = nope
+        try:
+            self.assertTrue(log.verify(records).ok)
+        finally:
+            log.read_all = original
+
+    def test_torn_tail_is_remembered_until_the_next_write_seals_it(self):
+        log = AuditLog(self.home)
+        log.append(body(1))
+        path = log.event_files()[0]
+        with open(path, "ab") as f:
+            f.write(b'{"seq": 2, "event": "PreToolUse", "data": {"tool_na')
+        self.assertEqual([r["seq"] for r in log.read_all()], [1])        # 没写完的半行先不计入，也不报错
+        log.append(body(2))                                               # 下一次写入：封口 + 恢复记录
+        records = log.read_all()
+        self.assertEqual([r["event"] for r in records], ["PreToolUse", "log.recovered", "PreToolUse"])
+        self.assertEqual(log.read_errors, [])
+        self.assertTrue(log.verify(records).ok)
+
+    def test_bad_lines_keep_their_line_numbers(self):
+        log = AuditLog(self.home)
+        log.append(body(1))
+        path = log.event_files()[0]
+        with open(path, "ab") as f:
+            f.write(b'{"broken": \n[1, 2]\n')                            # 一行解析不了、一行不是记录：都拦不住后面的写入
+        self.assertEqual(log.append(body(2))["seq"], 2)                 # 链头跳过这两行，接着上一条真记录
+        records = log.read_all()
+        self.assertEqual([r["seq"] for r in records], [1, 2])           # 坏行不算记录，也不拖垮后面的
+        self.assertEqual([e.split(" ")[0] for e in log.read_errors], [f"{path.name}:2", f"{path.name}:3"])
+        again = log.read_all()
+        self.assertEqual([e.split(" ")[0] for e in log.read_errors], [f"{path.name}:2", f"{path.name}:3"])
+        self.assertFalse(log.verify(again).ok)
+
+    def test_read_session_matches_filtering_the_whole_log(self):
+        log = AuditLog(self.home)
+        weird = 'sess_"引号"\\y'
+        for i in range(4):
+            log.append(body(i, session="sess_a" if i % 2 == 0 else weird))
+        log.append(body(9, session="sess_b", data={"note": 'nested "session":"sess_a" looks alike'}))
+        whole = log.read_all()
+        for sid in ("sess_a", weird, "sess_b", "sess_missing"):
+            with self.subTest(sid=sid):
+                self.assertEqual(log.read_session(sid), [r for r in whole if r.get("session") == sid])
+        self.assertEqual(log.read_errors, [])
+
+    def test_read_session_reports_a_broken_line_of_that_session(self):
+        log = AuditLog(self.home)
+        log.append(body(1, session="sess_a"))
+        path = log.event_files()[0]
+        with open(path, "ab") as f:
+            f.write(b'{"session":"sess_a", "broken\n')
+            f.write(b'{"session":"sess_a", "al')
+        self.assertEqual([r["seq"] for r in log.read_session("sess_a")], [1])
+        self.assertEqual([e.split(" ")[0] for e in log.read_errors], [f"{path.name}:2"])   # 最后一行没写完的不算错
 
 
 class StoreTimestampTests(TempHome):

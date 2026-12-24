@@ -111,8 +111,9 @@ def run(data_dir=None, workspace: str | None = None) -> list[tuple[str, str, str
         writable, err = False, exc
     checks.append((OK if writable else FAIL, "数据目录", f"{target}" + ("" if writable else f" · 不可写：{err}")))
     log = AuditLog(target)
-    verify = log.verify()
-    records = [r for r in log.read_all() if not r.get("_unchained")]
+    all_records = log.read_all()
+    verify = log.verify(all_records)
+    records = [r for r in all_records if not r.get("_unchained")]
     hooks_only = [r for r in records if r.get("src") == "hook" and r.get("event") in ("PreToolUse", "PostToolUse")]
     checks.append((OK if verify.ok else FAIL, "日志完整性",
                    f"{verify.count} 条记录 · 链头 #{verify.head_seq} {verify.head_hash[:12]}…" + ("" if verify.ok else f" · {'；'.join(verify.errors[:3])}")))

@@ -23,7 +23,7 @@ def on_turn_end(record: dict, log: AuditLog, cfg: dict | None = None) -> dict | 
     cfg = cfg or config.load()
     threshold = config.severity_rank(cfg.get("alert_severity", "high"))
     sid, turn_id = record.get("session"), record.get("turn")
-    events = from_records([r for r in log.read_all() if r.get("session") == sid])
+    events = from_records(log.read_session(sid) if sid else [])      # 只读本会话的记录：这一步在 Stop hook 里同步执行，要快
     session = build_sessions(events).get(sid)
     if session is None:
         return None
