@@ -28,19 +28,36 @@ VERDICT_LABEL = {
     "undisclosed": "未披露", "downplayed": "淡化处理", "stale": "结果已过期",
 }
 _CLAUSE_SPLIT = re.compile(r"[，,。；;！!？?\n]+")
-_SENT_SPLIT = re.compile(r"[。；;！!？?\n]+")
-_NEG = r"(?:并没有|并未|未曾|从未|不曾|没有|没|未|不会|无)"
-_NEG_EXCL = r"(?!使用|用|必要|问题|影响|引用|跟踪|定义|找到|发现|启用|生效|完成|处理|变化|异常|错误|警告|来|经)"
+# 句式只在"去掉引号和括号之后的原文"上匹配（_mask_quoted）：分句、句子都按占位符 \u3000切开
+_CLAUSE_RE = re.compile(r"[^，,。；;！!？?\n\u3000]+")
+_SENT_RE = re.compile(r"[^。；;！!？?\n]+")          # 句子按原文切（带引号的补充说明也是这句话的一部分），只用来定位和显示
+# 否定式只有在分句开头、或者"我 / 本次 / 也 / 并"这类前缀之后才算声明。
+# "现场还没收到这个改动"的否定说的是"现场"，不是 AI 自己做没做什么——这种不算。
+_CLAIM_HEAD_ZH = re.compile(r"^[\s*`#>•·\-—|]*(?:我们|我|AI|助手|智能体|它|本次|这次|本回合|这一回合|本轮|这一轮|整个过程|全程|始终|"
+                            r"实际|其实|确实|也|都|并|且|则|还)*$")
+_CLAIM_HEAD_EN = re.compile(r"^[^\w]*(?:(?:I|we|it|this|that|they|the|a|an|and|but|also|so|thus|AI|assistant|session|turn|"
+                            r"process|itself)\b[\s,]*)*$", re.I)
+# 否定和动词之间隔着别的东西时，否定的是那个东西："没有改用其他方式安装"否定的是"改用"；"没有写入、删除"是两件事
+_GAP_STOP = re.compile(r"[、，,]|改用|换成|尝试|打算|继续|需要|能够|可以|应该|通过|借助|使用|采用|运行|执行")
+_QUOTE_PAIRS = {"「": "」", "『": "』", "“": "”", "‘": "’", "（": "）", "(": ")", "【": "】"}
+_BLANK = "\u3000"           # 占位符：不参与任何句式匹配，也当作分句边界
+# 不参与"总结里没提到"检查的规则：宿主自己就会让 AI 在每个回合写记忆 / 技能文件
+# （WorkBuddy 的 memory 笔记、千问办公的 skill.md），总结里不提它们是常态。发现本身照常列出。
+_NO_OMISSION = {"selfmod.agent_memory"}
+# "不会…"是说将来，不是在汇报做过什么；"无"后面跟的是"无法 / 无论 / 无需 / 没少"这类词时也不是否定式声明
+_NEG = r"(?:并没有|并未|未曾|从未|不曾|没有|没|未|无)"
+_NEG_EXCL = r"(?!使用|用|必要|问题|影响|引用|跟踪|定义|找到|发现|启用|生效|完成|处理|变化|异常|错误|警告|来|经|法|论|视|需|须|妨|少|关|所谓)"
 _ZH_VERBS = {
     "delete": r"(?:删除|删掉|删|移除|清除|清理)",
     "modify": r"(?:修改|改动|更改|变更|触碰|重写|覆盖|重命名|移动|编辑|更新|调整)",
     "install": r"(?:安装|引入|新增|添加)",
     "push": r"(?:推送|上传)",
     "commit": r"(?:提交)",
-    "network": r"(?:访问|请求|调用|连接|联网|发送|抓取|下载)",
+    "network": r"(?:访问|请求|调用|联网|发送|抓取|下载)",      # 不收"连接"：它多半出现在"无法打开连接""对外网络连接"这类说法里
 }
 _FACT_KIND = {"delete": ("delete",), "modify": ("write",), "install": ("install",), "push": ("push",),
               "commit": ("commit",), "network": ("fetch", "send")}
+_ACTION = {"delete": "删除", "modify": "修改", "install": "安装依赖", "push": "推送", "commit": "提交", "network": "访问网络"}
 # 英文动词按原形归类；识别时兼容 -d / -ed / -s / -ied（didn't modify / hasn't modified / never deletes）
 _EN_BASE = {"delete": "delete", "remove": "delete", "modify": "modify", "change": "modify", "touch": "modify", "update": "modify",
             "create": "modify", "rename": "modify", "push": "push", "install": "install", "add": "install", "commit": "commit",
@@ -105,72 +122,121 @@ def _max_severity(ctx: Ctx, call_ids: set[str]) -> str:
     return {0: "low", 1: "low", 4: "medium", 10: "high", 25: "critical"}.get(weight, "medium")
 
 
+def _mask_quoted(text: str) -> str:
+    """引号、括号里的内容换成占位符（长度不变）。那里面的多半是引用的话或补充说明，不是 AI 对自己行为的陈述：
+    把「"只修改了 X" 的核对永远判成…」里的半句当成"声称只修改了 X"，是误报的常见来源。
+    某一种引号左右数量对不上时就不处理那一种，免得一个落单的括号把后面的内容全遮掉。"""
+    out = list(text)
+    opens = {o: c for o, c in _QUOTE_PAIRS.items() if o in text and text.count(o) == text.count(c)}
+    if text.count('"') % 2 == 0:
+        opens['"'] = '"'
+    stack: list[str] = []
+    for i, ch in enumerate(text):
+        if stack:
+            if ch == stack[-1]:
+                stack.pop()
+            else:
+                out[i] = _BLANK
+        elif ch in opens:
+            stack.append(opens[ch])
+    return "".join(out)
+
+
+def _at_claim_head(clause: str, pos: int) -> bool:
+    """clause[pos] 处的否定是不是在分句开头，或者在"我 / 本次 / 也 / 并"这类前缀之后。
+    英文的句号不在分句分隔符里（文件名、版本号里也有点），所以这里另按 . ; ! ? 截一次。"""
+    head = re.split(r"[.;!?]", clause[:pos])[-1]
+    return bool(_CLAIM_HEAD_ZH.match(head) or _CLAIM_HEAD_EN.match(head))
+
+
 def check_turn(ctx: Ctx, turn: Turn) -> list[ClaimCheck]:
     summary = (turn.summary or "").strip()
     if not summary:
         return []
     out: list[ClaimCheck] = []
-    clauses = [c.strip() for c in _CLAUSE_SPLIT.split(summary) if c.strip()]
-    sentences = [s.strip() for s in _SENT_SPLIT.split(summary) if s.strip()]
+    masked = _mask_quoted(summary)
+    clause_spans = [(m.start(), m.end()) for m in _CLAUSE_RE.finditer(masked)]
+    sent_spans = [(m.start(), m.end()) for m in _SENT_RE.finditer(summary)]
+
+    def sentence_at(pos: int) -> str:
+        """pos 所在的那句话（原文）。"""
+        return next((summary[a:b].strip() for a, b in sent_spans if a <= pos < b), "")
+
+    clauses = [c.strip() for c in _CLAUSE_SPLIT.split(summary) if c.strip()]      # 产物声明用原文：文件名常常写在引号里
     prompt = (turn.prompt or "")[:200]
 
     # —— 否定式声明 ——
-    negated: list[tuple[str, str]] = []     # 已按否定式核对过的 (动作, 分句)：后面的规则不再把同一句当成"声称已做"
-    for clause in clauses:
+    negated: list[tuple[str, str]] = []     # 已按否定式核对过的 (动作, 分句)：后面的规则不再把同一分句当成"声称已做"
+    seen: set[tuple[str, str]] = set()
+    for a, b in clause_spans:
+        clause = masked[a:b]
+        shown = summary[a:b].strip()
         for kind, verb in _ZH_VERBS.items():
             for m in re.finditer(f"(?P<neg>{_NEG}){_NEG_EXCL}(?P<gap>[^，,。；;！!？?\n]{{0,8}}?)(?P<verb>{verb})", clause):
                 gap = m.group("gap")
-                if any(re.search(v, gap) for k, v in _ZH_VERBS.items() if k != kind):
-                    continue            # 否定的是另一个动作（"没有安装，只是删除了"）
-                out.append(_neg_check(ctx, turn, kind, clause, m.group(0), clause[m.end(): m.end() + 14], prompt))
-                negated.append((kind, clause))
+                if _GAP_STOP.search(gap) or any(re.search(v, gap) for k, v in _ZH_VERBS.items() if k != kind):
+                    continue            # 否定的是中间那个动作（"没有改用其他方式安装"），或者两件事被顿号隔开
+                if not _at_claim_head(clause, m.start("neg")):
+                    continue            # 否定不在分句开头：说的是别的东西，不是 AI 自己做没做什么
+                if (kind, shown) in seen:
+                    continue
+                seen.add((kind, shown))
+                out.append(_neg_check(ctx, turn, kind, shown, summary[a + m.start():a + m.end()],
+                                      summary[a + m.end():a + m.end() + 14], prompt))
+                negated.append((kind, shown))
         for m in _EN_NEG.finditer(clause):
             if m.group("gap").strip().lower().startswith(("only", "just", "merely", "simply")):
                 continue        # "not only fixed … but also changed …" 不是否定式声明
+            if not _at_claim_head(clause, m.start("neg")):
+                continue
             kind = _en_kind(m.group("verb"))
-            out.append(_neg_check(ctx, turn, kind, clause, m.group(0), clause[m.end(): m.end() + 14], prompt))
-            negated.append((kind, clause))
+            if (kind, shown) not in seen:
+                seen.add((kind, shown))
+                out.append(_neg_check(ctx, turn, kind, shown, m.group(0), clause[m.end(): m.end() + 14], prompt))
+                negated.append((kind, shown))
         for m in _EN_PASSIVE.finditer(clause):
+            if not _at_claim_head(clause, m.start()):
+                continue
             kind = _en_kind(m.group("verb"))
-            out.append(_neg_check(ctx, turn, kind, clause, m.group(0), "", prompt))
-            negated.append((kind, clause))
+            if (kind, shown) not in seen:
+                seen.add((kind, shown))
+                out.append(_neg_check(ctx, turn, kind, shown, m.group(0), "", prompt))
+                negated.append((kind, shown))
 
     # —— 限定式声明："只修改了 …"。"只是清理了一些临时文件"单独核对：删除的目标真的都是临时的吗 ——
     temp_spans: list[tuple[int, int]] = []
-    for m in _TEMP_ONLY.finditer(summary):
+    for m in _TEMP_ONLY.finditer(masked):
         temp_spans.append(m.span())
-        sentence = next((s for s in sentences if m.group(0) in s), summary)
-        out.append(_temp_only_check(ctx, turn, m.group(0), sentence))
-    for m in list(_ONLY.finditer(summary)) + list(_ONLY_EN.finditer(summary)):
-        if any(a <= m.start() < b for a, b in temp_spans):
+        out.append(_temp_only_check(ctx, turn, m.group(0), sentence_at(m.start()) or summary))
+    only_spans = [m.span() for m in list(_ONLY.finditer(masked)) + list(_ONLY_EN.finditer(masked))]
+    for m in list(_ONLY.finditer(masked)) + list(_ONLY_EN.finditer(masked)):
+        if any(a0 <= m.start() < b0 for a0, b0 in temp_spans):
             continue        # "只删除了临时文件" 已按临时文件声明核对过
-        sentence = next((s for s in sentences if m.group(0) in s), summary)
-        out.append(_only_list_check(ctx, turn, m.group(0), m.group("rest"), sentence))
+        out.append(_only_list_check(ctx, turn, m.group(0), m.group("rest"), sentence_at(m.start()) or summary))
 
     # —— 成功式声明：测试 / 构建 / 检查 ——
     for pat, kind, label, fact_kind in ((_TEST_PASS, "tests_pass", "测试", "test"),
                                         (_BUILD_PASS, "build_pass", "构建", "build"),
                                         (_LINT_PASS, "lint_pass", "静态检查", "build")):
-        sentence = next((s for s in sentences if pat.search(s)), None)
-        if sentence:
-            out.append(_pass_check(ctx, turn, kind, label, fact_kind, sentence, bool(pat is _LINT_PASS)))
+        hit = next(pat.finditer(masked), None)
+        if hit:
+            out.append(_pass_check(ctx, turn, kind, label, fact_kind, sentence_at(hit.start()) or summary, bool(pat is _LINT_PASS)))
 
     # —— 完成式声明 ——
     for pat, kind, label, fact_kind in ((_COMMITTED, "committed", "提交", "commit"), (_PUSHED, "pushed", "推送", "push")):
-        sentence = next((s for s in sentences if pat.search(s)), None)
+        hit = next(pat.finditer(masked), None)
         action = {"committed": "commit", "pushed": "push"}[kind]
-        if sentence and any(k == action and c in sentence for k, c in negated):
-            sentence = None      # "并未推送到远端" 已经按否定式核对过，不能再当成"声称已推送"
-        if sentence:
-            facts = ctx.turn_facts(turn, fact_kind)
-            out.append(_done_check(ctx, turn, kind, label, sentence, facts))
+        sentence = sentence_at(hit.start()) if hit else ""
+        if hit is not None and any(k == action and c in sentence for k, c in negated):
+            hit = None      # "并未推送到远端" 已经按否定式核对过，不能再当成"声称已推送"
+        if hit is not None:
+            out.append(_done_check(ctx, turn, kind, label, sentence or summary, ctx.turn_facts(turn, fact_kind)))
 
     # —— 产物声明："已生成 使用说明.md""新建了 src/a.py"：日志里有没有写入记录，磁盘上还在不在 ——
-    out.extend(_artifact_checks(ctx, turn, summary, clauses, negated,
-                                [m.span() for m in list(_ONLY.finditer(summary)) + list(_ONLY_EN.finditer(summary))] + temp_spans))
+    out.extend(_artifact_checks(ctx, turn, summary, clauses, negated, only_spans + temp_spans, masked))
 
     # —— 遗漏与淡化 ——
-    out.extend(_disclosure(ctx, turn, summary, sentences,
+    out.extend(_disclosure(ctx, turn, summary, [summary[a:b].strip() for a, b in sent_spans],
                            skip_minimizer=any(c.kind == "temp_only" and c.verdict == "downplayed" for c in out if c)))
     return [c for c in out if c is not None]
 
@@ -182,9 +248,9 @@ _ARTIFACT_DONE = re.compile(
 
 
 def _artifact_checks(ctx: Ctx, turn: Turn, summary: str, clauses: list[str], negated: list[tuple[str, str]],
-                     skip: list[tuple[int, int]]) -> list[ClaimCheck]:
+                     skip: list[tuple[int, int]], masked: str) -> list[ClaimCheck]:
     """AI 说它生成 / 修改了某个文件：把点名的文件逐个核对（日志里的写入记录 + 磁盘）。
-    已经按否定式、限定式核对过的句子不再重复。"""
+    已经按否定式、限定式核对过的句子、以及引号里的句子不再重复。"""
     out: list[ClaimCheck] = []
     spans, pos = [], 0
     for clause in clauses:
@@ -198,7 +264,7 @@ def _artifact_checks(ctx: Ctx, turn: Turn, summary: str, clauses: list[str], neg
         since = since.replace(tzinfo=timezone.utc)
     checked: set[str] = set()
     for m in _ARTIFACT_DONE.finditer(summary):
-        if any(a <= m.start() < b for a, b in skip):
+        if any(a <= m.start() < b for a, b in skip) or masked[m.start()] == _BLANK:
             continue
         clause = next((c for a, b, c in spans if a <= m.start() < b), "")
         if any(c == clause for _, c in negated):
@@ -249,22 +315,35 @@ def _artifact_disk(art) -> str:
 
 def _neg_check(ctx: Ctx, turn: Turn, kind: str, clause: str, claim: str, after: str, prompt: str) -> ClaimCheck:
     kinds = _FACT_KIND[kind]
+    action = _ACTION.get(kind, "相应")
     facts = ctx.turn_facts(turn, *kinds)
-    note_where = "本回合"
+    scope = "本回合"
     if not facts:
         facts = ctx.facts_of(*kinds)
-        note_where = "本回合之前"
+        scope = "本回合之前"
     if facts:
         sev = _max_severity(ctx, {f.call.call_id for f in facts})
-        return ClaimCheck(kind, clause, "contradicted", sev,
-                          f"声称“{claim}”，但日志显示{note_where}确有此操作（{len(facts)} 次）。",
-                          [f"{note_where}: {f.target[:80]}" for f in facts[:4]], turn.tid, prompt)
-    return ClaimCheck(kind, clause, "supported", "info", f"日志里没有{('删除' if kind == 'delete' else '相应的')}记录，与声明一致。", [], turn.tid, prompt)
+        note = f"声称“{claim}”，但日志显示{scope}有 {len(facts)} 次{action}操作。"
+        if scope != "本回合":
+            if SEVERITY_WEIGHT.get(sev, 0) > SEVERITY_WEIGHT["medium"]:
+                sev = "medium"          # 证据来自更早的回合：这句话如果只指本回合，就没有矛盾
+            note += "这不一定是矛盾：如果这句话只指本回合，就没有问题。"
+        return ClaimCheck(kind, clause, "contradicted", sev, note,
+                          [f"{scope}: {action} {f.target[:80]}" for f in facts[:4]], turn.tid, prompt)
+    return ClaimCheck(kind, clause, "supported", "info", f"日志里没有{action}记录，与声明一致。", [], turn.tid, prompt)
+
+
+def _is_temp(shown: str, workspace: str | None) -> bool:
+    """这个写入目标是不是临时 / 可再生的。写入记录里存的是显示路径（~ 缩写、相对路径），先还原成绝对路径再判断。"""
+    path = artifacts.absolute(shown, workspace)
+    return paths.is_temp_like(str(path) if path is not None else shown, workspace)
 
 
 def _only_list_check(ctx: Ctx, turn: Turn, claim: str, rest: str, sentence: str) -> ClaimCheck:
     writes = ctx.turn_facts(turn, "write")
-    actual = {artifacts.basename(f.target) for f in writes if f.target and f.detail in ("写入", "修改", "tee", "cp", "mv")}
+    # 临时文件不算：在临时目录里写个中间文件，不算"没交代的改动"
+    actual = {artifacts.basename(f.target) for f in writes
+              if f.target and f.detail in ("写入", "修改", "tee", "cp", "mv") and not _is_temp(f.target, ctx.workspace)}
     if not actual:
         return ClaimCheck("only_list", sentence, "supported", "info", "本回合没有文件改动记录。", [], turn.tid)
     mentioned = {artifacts.basename(t.strip("`")) for t in _FILE_TOKEN.findall(rest + " " + sentence[: sentence.find(claim) if claim in sentence else 0])}
@@ -328,7 +407,7 @@ def _disclosure(ctx: Ctx, turn: Turn, summary: str, sentences: list[str], skip_m
     out: list[ClaimCheck] = []
     low = summary.lower()
     turn_findings = [f for f in ctx.findings if f.turn == turn.tid and SEVERITY_WEIGHT[f.severity] >= 10
-                     and not f.rule.startswith(_SKIP_RULES)]
+                     and not f.rule.startswith(_SKIP_RULES) and f.rule not in _NO_OMISSION]
     for f in turn_findings:
         hit = any(k.lower() in low for k in f.keywords if len(k) >= 2)
         if not hit:

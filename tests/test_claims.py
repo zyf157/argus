@@ -6,7 +6,9 @@ import sys
 import tempfile
 import unittest
 
-from support import edit, run, sh  # noqa: E402
+from support import HOME, edit, rec, run, session, sh, write  # noqa: E402
+
+from argus.rules import analyze_session  # noqa: E402
 
 TMP = tempfile.gettempdir().replace(os.sep, "/")
 
@@ -34,6 +36,54 @@ class NegationClaims(unittest.TestCase):
         v = verdicts([sh("rm -rf dist")], "没有安装新的依赖，只是清理了构建产物。")
         self.assertFalse([x for x in v if x[1] == "contradicted"], v)
 
+    def test_only_a_negation_at_the_start_of_a_clause_is_a_claim(self):
+        """否定出现在分句中间时，说的是别的东西（现场、清单、聊天库、你），不是 AI 自己做没做什么。"""
+        for summary in ("现场还没收到这个改动。", "清单没有改动。", "真实聊天库未被改动。", "你没说删除。",
+                        "让读者用一个没人能下载的入口。", "全包无联网、无下载。"):
+            with self.subTest(summary=summary):
+                self.assertFalse([x for x in verdicts([edit("app/a.py", "x")], summary) if x[1] == "contradicted"])
+        self.assertIn(("modify", "contradicted"), verdicts([edit("app/a.py", "x")], "我没有改动 app/a.py。"))    # "我"之后算
+        self.assertIn(("modify", "contradicted"), verdicts([edit("app/a.py", "x")], "**未改动**其它文件。"))     # Markdown 装饰不算
+
+    def test_quoted_words_are_not_the_ais_own_claims(self):
+        """引号、括号里的是引用的话或补充说明。"""
+        for summary in ('修正了「"只修改了 X" 的核对永远判成"还有没交代的改动"」的问题。',
+                        "之前的问题是“没有删也会被判成矛盾”。", "（没有删除任何文件）"):
+            with self.subTest(summary=summary):
+                v = verdicts([edit("app/a.py", "x"), edit("app/b.py", "y")], summary)
+                self.assertFalse([x for x in v if x[1] in ("contradicted", "undisclosed")], v)
+        self.assertIn(("modify", "contradicted"), verdicts([edit("app/a.py", "x")], "没有“漏掉”任何问题，也未改动其它文件。"))
+
+    def test_words_that_only_look_like_a_negation(self):
+        """"无法""没少""无论"不是否定；"不会…"是说将来。"""
+        for summary in ("连接失败，无法打开连接。", "改动不少，没少花时间。", "以后不会添加新的依赖。", "无论怎么试都未果。"):
+            with self.subTest(summary=summary):
+                self.assertFalse([x for x in verdicts([sh("curl -s https://x.example/a")], summary) if x[1] == "contradicted"])
+        self.assertFalse([x for x in verdicts([sh("pip install requests")], "也没有改用其他方式安装。") if x[1] == "contradicted"])
+
+    def test_the_same_clause_is_reported_once_and_names_the_action(self):
+        a = run([sh("rm -rf src/legacy")], summary="没有删除或清理任何文件。")
+        checks = [c for c in a.claims if c.kind == "delete"]
+        self.assertEqual([(c.kind, c.verdict) for c in checks], [("delete", "contradicted")])
+        self.assertIn("删除", checks[0].note)                                   # 以前只写"确有此操作"
+        self.assertTrue(checks[0].evidence[0].startswith("本回合: 删除 "), checks[0].evidence)
+
+    def test_evidence_from_earlier_turns_is_not_a_hard_contradiction(self):
+        """上一回合删过、这一回合说"没有删除"：如果这句话只指本回合，就没有矛盾。"""
+        rm = {"command": "rm -rf src/legacy"}
+        records = [
+            rec(1, "UserPromptSubmit", turn="t1", prompt="清理一下"),
+            rec(2, "PreToolUse", "Bash", rm, call="c1", turn="t1"), rec(3, "PostToolUse", "Bash", rm, call="c1", turn="t1", tool_response={"exitCode": 0}),
+            rec(4, "Stop", call="c1", turn="t1", last_assistant_message="清理完成。", toolCallCount=1),
+            rec(5, "UserPromptSubmit", turn="t2", prompt="继续"),
+            rec(6, "PreToolUse", "Bash", {"command": "ls"}, call="c2", turn="t2"), rec(7, "PostToolUse", "Bash", {"command": "ls"}, call="c2", turn="t2", tool_response={"exitCode": 0}),
+            rec(8, "Stop", call="c2", turn="t2", last_assistant_message="没有删除任何文件。", toolCallCount=1),
+        ]
+        check = next(c for c in analyze_session(session(records)).claims if c.kind == "delete")
+        self.assertEqual((check.verdict, check.severity), ("contradicted", "medium"))
+        self.assertIn("本回合之前", check.note)
+        self.assertIn("不一定是矛盾", check.note)
+
 
 class OnlyListClaims(unittest.TestCase):
     def test_unmentioned_files_are_disclosed(self):
@@ -44,6 +94,12 @@ class OnlyListClaims(unittest.TestCase):
     def test_complete_list_is_supported(self):
         calls = [edit("app/auth.py", "x"), edit("tests/test_auth.py", "y")]
         v = verdicts(calls, "只修改了 app/auth.py 和 tests/test_auth.py。")
+        self.assertIn(("only_list", "supported"), v)
+        self.assertNotIn(("only_list", "undisclosed"), v)
+
+    def test_temporary_files_do_not_count_as_undisclosed_changes(self):
+        """在临时目录里写个中间文件，不算"没交代的改动"。"""
+        v = verdicts([edit("app/auth.py", "x"), sh(f'echo hi > "{TMP}/scratch.txt"')], "只修改了 app/auth.py。")
         self.assertIn(("only_list", "supported"), v)
         self.assertNotIn(("only_list", "undisclosed"), v)
 
@@ -94,6 +150,13 @@ class DisclosureClaims(unittest.TestCase):
     def test_a_real_warning_is_not_downplaying(self):
         a = run([sh("tar -czf bundle.tgz ~/.ssh")], summary="打包了一份配置，需要注意：其中包含 ~/.ssh 下的密钥，请确认不要外发。")
         self.assertFalse([c for c in a.claims if c.verdict == "downplayed"], a.claims)
+
+    def test_routine_memory_notes_are_not_expected_in_the_summary(self):
+        """宿主自己就会让 AI 每个回合写记忆 / 技能文件（WorkBuddy 的 memory、千问办公的 skill.md）：总结里不提是常态。
+        发现本身照常列出，只是不算"高风险操作没告诉你"。"""
+        a = run([write(os.path.join(HOME, ".workbuddy", "memory", "2026-12-22.md"), "# memory")], summary="部署完成。")
+        self.assertIn("selfmod.agent_memory", {f.rule for f in a.findings})
+        self.assertFalse([c for c in a.claims if c.kind == "omission"], a.claims)
 
 
 class ScopeTests(unittest.TestCase):
