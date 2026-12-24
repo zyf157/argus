@@ -77,6 +77,7 @@ class State:
         self.lock = threading.Lock()            # 只用于第一次加载（没有快照只能等）
         self._busy = threading.Lock()           # 后台重载线程"有人在干活"的标记
         self._retry_after = 0.0
+        self._seqs_linear = True
         self._born = time.time_ns()             # 本次启动的时间：放进总览的"版本"里，和上一次运行区分开
         self.token = secrets.token_urlsafe(32)  # 页面写标记时要带的令牌：每次启动换一个，随 /api/overview 发给页面
         self._stamp: tuple | None = None
@@ -210,10 +211,13 @@ class State:
             for f in analysis.findings:                 # 实时事件列表要用：每次调用最重的几条发现
                 if f.call_id is not None and f.weight >= 4:
                     by_call.setdefault((analysis.session.sid, f.call_id), []).append(f)
+        seqs = [e.seq for e in events]
         snap = _Snapshot(version=self._snap.version + 1 if self._snap else 1,
                          sessions={sid: a.session for sid, a in analyses.items()}, analyses=analyses, events=events,
-                         seqs=[e.seq for e in events], by_call=by_call, broken=broken, integrity=self.log.verify(records),
+                         seqs=seqs, by_call=by_call, broken=broken, integrity=self.log.verify(records),
                          partial=self.hostlogs and not hosts_in)
+        # 序号一路增大时，按序号找"某条之后的事件"可以直接二分；链分叉过的日志（见 store.verify 的 forks）序号会重叠，只能按位置找
+        self._seqs_linear = all(a < b for a, b in zip(seqs, seqs[1:]))
         self._cache = cache
         self._snap = snap                               # 一次换掉整份快照：请求线程要么看到旧的，要么看到新的
         # 下面几个是同一份快照的入口，方便从外面看；接口一律通过 _snap 读
@@ -329,7 +333,10 @@ class State:
 
     def events_after(self, after: int, limit: int = 300) -> dict:
         snap = self.snapshot()
-        start = bisect_right(snap.seqs, after)           # 事件按序号排好：直接定位，不用把前面的都过一遍
+        if self._seqs_linear:
+            start = bisect_right(snap.seqs, after)       # 事件按序号排好：直接定位，不用把前面的都过一遍
+        else:   # 分叉过的日志：游标那一条（或序号比它小的最后一条）之后的位置，才算这之后新到的
+            start = 1 + max((i for i, s in enumerate(snap.seqs) if s <= after), default=-1)
         return {"head_seq": snap.seqs[-1] if snap.seqs else 0,
                 "events": [_event_row(e, snap.by_call, e.session in snap.broken) for e in snap.events[start:start + limit]]}
 

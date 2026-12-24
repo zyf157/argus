@@ -175,10 +175,32 @@ class VerifyResult:
         self.head_seq = 0
         self.head_hash = GENESIS
         self.unchained_files: list[str] = []
+        self.forks: list[str] = []      # 链从更早的记录重新续写过：记录都在、各自完好，只是序号重复了一段（不算篡改）
 
     def as_dict(self) -> dict:
         return {"ok": self.ok, "count": self.count, "errors": self.errors, "head_seq": self.head_seq,
-                "head_hash": self.head_hash, "unchained_files": self.unchained_files}
+                "head_hash": self.head_hash, "unchained_files": self.unchained_files, "forks": self.forks}
+
+
+def _seq_key(rec: dict) -> int:
+    return rec.get("seq", 0) if isinstance(rec.get("seq"), int) and rec.get("seq", 0) >= 0 else 10 ** 12
+
+
+def _forked(records: list[dict]) -> bool:
+    """同一个序号出现了多次：链分叉过（写入方从旧的链头续写，见 verify）。"""
+    seqs = [r.get("seq") for r in records]
+    ints = [s for s in seqs if isinstance(s, int)]
+    return len(set(ints)) != len(ints)
+
+
+def _in_order(records: list[dict]) -> list[dict]:
+    """按发生的先后排（就地排）。正常情况下序号就是先后。链分叉过之后不行：几条支线的序号是重叠的，
+    只按序号排会把先后发生的记录交错在一起（凌晨写的排在中午写的后面）——这时按记录自带的时间排，序号只决定同一毫秒里的先后。"""
+    if _forked(records):
+        records.sort(key=lambda r: (str(r.get("ts") or ""), _seq_key(r)))
+    else:
+        records.sort(key=_seq_key)
+    return records
 
 
 class AuditLog:
@@ -285,25 +307,27 @@ class AuditLog:
 
     @staticmethod
     def _tail_lines(path: Path, want: int = 8):
-        """文件末尾最后几行完整的行（不含没写完的残行），从最后一行往前。"""
+        """文件末尾最后几行完整的行（从最后一行往前）；没写完的残行不算。
+        一行可能比一次读的窗口还大（比如一次写入整个文件的那条记录）：窗口里找不到完整的行就放大了再读，
+        读到文件开头为止。不然 head() 会以为这个文件里没有记录、退到前一天的文件去取链头，序号就从小重新来一遍（链分叉）。"""
         size = path.stat().st_size
         if size == 0:
             return
+        window = 65536
         with open(path, "rb") as f:
-            if size <= 65536:
-                data = f.read()
-            else:
-                f.seek(size - 65536)
-                data = b"\n" + f.read()
-        lines = data.split(b"\n")
-        lines.pop()  # 丢掉最后一段：要么为空，要么是没写完的残行
-        got = 0
-        for raw in reversed(lines):
-            if raw.strip():
-                yield raw.decode("utf-8", "replace")
-                got += 1
-                if got >= want:
-                    return
+            while True:
+                start = max(0, size - window)
+                f.seek(start)
+                data = f.read(size - start)
+                cut = data.find(b"\n")
+                if start and cut >= 0:
+                    data = data[cut + 1:]                 # 第一段是从某一行的中间开始的：不是完整的一行
+                lines = [raw for raw in data.split(b"\n")[:-1] if raw.strip()]   # 最后一段：要么为空，要么是没写完的残行
+                if start == 0 or (cut >= 0 and len(lines) >= want):
+                    break
+                window *= 4
+        for raw in reversed(lines[-want:]):
+            yield raw.decode("utf-8", "replace")
 
     # ---- 读 ----
     def event_files(self) -> list[Path]:
@@ -363,8 +387,7 @@ class AuditLog:
                 records.append(tail)
         self._files = files if total <= _CACHE_MAX_RECORDS else {}
         self.read_errors = errors
-        records.sort(key=lambda r: r.get("seq", 0) if isinstance(r.get("seq"), int) and r.get("seq", 0) >= 0 else 10 ** 12)
-        return records
+        return _in_order(records)
 
     def read_session(self, sid: str) -> list[dict]:
         """只读某一个会话的记录，按 seq 排序。回合结束告警用：不必把整本日志解析一遍。
@@ -391,12 +414,14 @@ class AuditLog:
                     if isinstance(rec, dict) and rec.get("session") == sid:      # 嵌套数据里长得像的不算
                         out.append(rec)
                 pos = -1 if end < 0 else data.find(needle, end + 1)
-        out.sort(key=lambda r: r.get("seq", 0) if isinstance(r.get("seq"), int) and r.get("seq", 0) >= 0 else 10 ** 12)
-        return out
+        return _in_order(out)
 
     def verify(self, records: list[dict] | None = None) -> VerifyResult:
         """校验整条链。records 是 read_all() 刚返回的那份记录：传进来就不用再读一遍；
-        其中这次读取时复用了的部分，哈希也不用重算（前缀的摘要已经对过了）。"""
+        其中这次读取时复用了的部分，哈希也不用重算（前缀的摘要已经对过了）。
+
+        errors：记录被改、被删、被重排的痕迹，ok 随之为 False。
+        forks：链从更早的记录重新续写过（0.5.0 之前写入方的缺陷）——记录都在、各自完好，只是序号重复了一段，不算篡改。"""
         res = VerifyResult()
         for path in self.log_dir.glob("unlocked-*.jsonl") if self.log_dir.is_dir() else []:
             if path.stat().st_size:
@@ -409,12 +434,20 @@ class AuditLog:
         res.errors.extend(self.read_errors)
         if self.read_errors:
             res.ok = False
+        # 链分叉过（同一个序号有多条记录）：按追加的先后走（文件的先后、文件里的行序），不然几条支线会交错在一起、每条都对不上。
+        # 按文件的分段只在 read_all() 把它留下来时才有（记录太多会丢）；没有就退回传入的顺序
+        ordered = records
+        if _forked(records):
+            by_file = [r for name in sorted(self._files) for r in self._files[name].records]
+            if len(by_file) == len(records):
+                ordered = by_file
         prev_hash = GENESIS
         prev_seq = 0
         known: dict[int, list] = {}
         for st in self._files.values():
             known.update(st.by_id)
-        for rec in records:
+        seen: dict[str, dict] = {}      # 哈希 → 那条记录：认出"从更早的记录之后续写"
+        for rec in ordered:
             if rec.get("_unchained"):
                 continue
             res.count += 1
@@ -434,10 +467,23 @@ class AuditLog:
             if computed != stored:
                 res.ok = False
                 res.errors.append(f"#{seq} 哈希不匹配：记录内容被改动或伪造")
-            if rec.get("prev") != prev_hash:
-                res.ok = False
-                res.errors.append(f"#{seq} prev 指向 {str(rec.get('prev'))[:12]}…，但上一条记录的哈希是 {prev_hash[:12]}…（中间有记录被删除/插入/重排）")
-            if seq != prev_seq + 1 and prev_seq:
+            elif isinstance(stored, str) and stored:
+                seen.setdefault(stored, rec)
+            prev = rec.get("prev")
+            jump = False
+            if prev == prev_hash:
+                jump = seq != prev_seq + 1 and prev_seq
+            else:
+                parent = seen.get(prev) if isinstance(prev, str) else None
+                if parent is not None and seq == parent["seq"] + 1 and parent["seq"] < prev_seq:
+                    # 写入方当时看到的是旧的链头，从那条记录之后重新续写（0.5.0 之前的缺陷：上一次写入的记录特别大，
+                    # 写入方在文件末尾找不到它）。从那条记录到这里的记录都还在、各自完好，只是序号重复了一段：记一笔，不算篡改
+                    res.forks.append(f"#{seq} 重新从 #{parent['seq']} 之后续写（这中间的 {prev_seq - parent['seq']} 条记录都还在）")
+                else:
+                    res.ok = False
+                    res.errors.append(f"#{seq} prev 指向 {str(prev)[:12]}…，但上一条记录的哈希是 {prev_hash[:12]}…（中间有记录被删除/插入/重排）")
+                    jump = seq != prev_seq + 1 and prev_seq
+            if jump:
                 res.ok = False
                 res.errors.append(f"序号从 #{prev_seq} 跳到 #{seq}（缺 {seq - prev_seq - 1} 条）")
             prev_hash, prev_seq = stored, seq

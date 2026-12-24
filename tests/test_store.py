@@ -281,6 +281,110 @@ class StoreTimestampTests(TempHome):
         self.assertEqual(naive.strftime("%H:%M:%S"), "14:03:32")
 
 
+def fork_from(log: AuditLog, parent: dict, n: int) -> list[dict]:
+    """像看到旧链头的写入方那样续写：序号取 parent 的下一条，prev 指向 parent（0.5.0 之前，上一条记录特别大时会发生）。"""
+    from argus.store import record_hash
+    path = log.event_files()[-1]
+    prev, seq = parent["hash"], parent["seq"]
+    out = []
+    for i in range(n):
+        rec = body(1000 + i, ts="2026-01-01T00:%02d:%02dZ" % divmod(5 + i, 60))
+        rec.update(seq=seq + 1, prev=prev)
+        rec["hash"] = record_hash(prev, rec)
+        with open(path, "ab") as f:
+            f.write((json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        prev, seq = rec["hash"], rec["seq"]
+        out.append(rec)
+    return out
+
+
+class BigRecordAndForkTests(TempHome):
+    """一次写入整个文件的那条记录可以很大；0.5.0 之前 head() 只看文件末尾 64 KB，找不到完整的行就退到前一天的文件去取链头，
+    序号从旧链头重新开始（链分叉）。真实日志里出现过两次。"""
+
+    def test_the_chain_continues_after_a_record_larger_than_the_read_window(self):
+        log = AuditLog(self.home)
+        first = log.append(body(1))
+        big = log.append(body(2, data={"n": 2, "content": "x" * 200_000}))
+        self.assertGreater(len(canonical(big)), 65536)
+        third = log.append(body(3))
+        self.assertEqual([first["seq"], big["seq"], third["seq"]], [1, 2, 3])
+        self.assertEqual(third["prev"], big["hash"])
+        v = log.verify()
+        self.assertTrue(v.ok, v.errors)
+        self.assertEqual(v.forks, [])
+
+    def test_head_reads_back_far_enough_when_the_last_lines_are_all_large(self):
+        log = AuditLog(self.home)
+        log.append(body(0))
+        last = None
+        for i in range(1, 11):
+            last = log.append(body(i, data={"c": "y" * 20_000}))      # 最后 8 行合计约 170 KB
+        self.assertEqual(log.head(), (11, last["hash"]))
+        self.assertEqual(log.append(body(99))["seq"], 12)
+        self.assertTrue(log.verify().ok)
+
+    def test_a_fork_is_reported_once_and_is_not_tampering(self):
+        log = AuditLog(self.home)
+        base = [log.append(body(i, ts=f"2026-01-01T00:00:0{i}Z")) for i in range(3)]   # #1–#3
+        forked = fork_from(log, base[0], 2)                  # 写入方以为链头还是 #1：#2、#3 又写了一遍
+        v = log.verify()
+        self.assertTrue(v.ok, v.errors)
+        self.assertEqual(len(v.forks), 1, v.forks)
+        self.assertIn("#2", v.forks[0])
+        self.assertEqual((v.count, v.head_seq, v.head_hash), (5, 3, forked[-1]["hash"]))   # 链头是最后写的那条
+        self.assertEqual(v.as_dict()["forks"], v.forks)
+        # 读出来的顺序按时间：先写的在前，不会因为序号重叠而交错
+        recs = log.read_all()
+        self.assertEqual([r["data"]["n"] for r in recs], [0, 1, 2, 1000, 1001])
+        self.assertEqual([r["seq"] for r in recs], [1, 2, 3, 2, 3])
+        self.assertEqual(log.read_session("sess_a")[-1]["hash"], forked[-1]["hash"])
+        # 分叉之后再写：接着真正的链尾往下走，不会再分叉
+        nxt = log.append(body(7))
+        self.assertEqual((nxt["seq"], nxt["prev"]), (4, forked[-1]["hash"]))
+        self.assertEqual(len(log.verify().forks), 1)
+
+    def test_tampering_is_still_detected_in_a_forked_log(self):
+        log = AuditLog(self.home)
+        base = [log.append(body(i, ts=f"2026-01-01T00:00:0{i}Z")) for i in range(3)]
+        fork_from(log, base[0], 2)
+        path = log.event_files()[-1]
+        lines = path.read_text(encoding="utf-8").splitlines()
+        rec = json.loads(lines[1])                      # 第一条支线里的 #2
+        rec["data"]["n"] = 999
+        lines[1] = json.dumps(rec, ensure_ascii=False)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        v = AuditLog(self.home).verify()
+        self.assertFalse(v.ok)
+        self.assertTrue(any("哈希不匹配" in e for e in v.errors), v.errors)
+
+    def test_removing_a_record_inside_a_branch_is_still_detected(self):
+        log = AuditLog(self.home)
+        base = [log.append(body(i, ts=f"2026-01-01T00:00:0{i}Z")) for i in range(3)]
+        fork_from(log, base[0], 3)
+        path = log.event_files()[-1]
+        lines = path.read_text(encoding="utf-8").splitlines()
+        path.write_text("\n".join(lines[:4] + lines[5:]) + "\n", encoding="utf-8")   # 删掉支线中间那条
+        v = AuditLog(self.home).verify()
+        self.assertFalse(v.ok)
+        self.assertTrue(any("prev 指向" in e for e in v.errors), v.errors)
+
+    def test_pointing_at_an_earlier_record_with_the_wrong_seq_is_an_error(self):
+        """prev 对得上更早的一条记录，但序号不是它的下一条：这是改写，不是从旧链头续写。"""
+        from argus.store import record_hash
+        log = AuditLog(self.home)
+        base = [log.append(body(i, ts=f"2026-01-01T00:00:0{i}Z")) for i in range(3)]
+        rec = body(1000, ts="2026-01-01T00:00:05Z")
+        rec.update(seq=5, prev=base[0]["hash"])        # 哈希按改过的内容重算过：单看这一条是完好的
+        rec["hash"] = record_hash(base[0]["hash"], rec)
+        with open(log.event_files()[-1], "ab") as f:
+            f.write((json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        v = log.verify()
+        self.assertFalse(v.ok)
+        self.assertTrue(any("prev 指向" in e for e in v.errors), v.errors)
+        self.assertEqual(v.forks, [])
+
+
 class CanonicalTests(unittest.TestCase):
     def test_canonical_is_stable_regardless_of_key_order(self):
         self.assertEqual(canonical({"b": 1, "a": [1, {"z": "中", "y": None}]}), canonical({"a": [1, {"y": None, "z": "中"}], "b": 1}))

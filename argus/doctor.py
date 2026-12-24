@@ -115,8 +115,9 @@ def run(data_dir=None, workspace: str | None = None) -> list[tuple[str, str, str
     verify = log.verify(all_records)
     records = [r for r in all_records if not r.get("_unchained")]
     hooks_only = [r for r in records if r.get("src") == "hook" and r.get("event") in ("PreToolUse", "PostToolUse")]
-    checks.append((OK if verify.ok else FAIL, "日志完整性",
-                   f"{verify.count} 条记录 · 链头 #{verify.head_seq} {verify.head_hash[:12]}…" + ("" if verify.ok else f" · {'；'.join(verify.errors[:3])}")))
+    checks.append((FAIL if not verify.ok else WARN if verify.forks else OK, "日志完整性",
+                   f"{verify.count} 条记录 · 链头 #{verify.head_seq} {verify.head_hash[:12]}…" + ("" if verify.ok else f" · {'；'.join(verify.errors[:3])}")
+                   + (f" · {len(verify.forks)} 处从旧链头重新续写（旧版本的缺陷，记录都在）" if verify.forks else "")))
     latest = records[-1].get("ts") if records else None
     if hooks_only:
         checks.append((OK, "最近活动", f"最近一次 hook 事件：{latest}"))

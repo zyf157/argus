@@ -24,8 +24,9 @@ _REF_ID = re.compile(r"F-\d+", re.I)          # 发现的编号；对不上它�
 
 def _integrity(data_dir) -> str:
     v = AuditLog(data_dir).verify()
+    forks = f" · 有 {len(v.forks)} 处从旧链头重新续写（0.5.0 之前写入方的缺陷，记录都在）" if v.forks else ""
     if v.ok:
-        return f"日志完整性  ✓ {v.count} 条记录，哈希链完整（链头 #{v.head_seq} {v.head_hash[:16]}…）"
+        return f"日志完整性  ✓ {v.count} 条记录，哈希链完整（链头 #{v.head_seq} {v.head_hash[:16]}…）{forks}"
     return "日志完整性  ✗ " + "；".join(v.errors[:4])
 
 
@@ -154,6 +155,10 @@ def cmd_verify(args) -> int:
     print(f"结果    {'完整 ✓' if v.ok else '发现问题 ✗'}")
     for err in v.errors:
         print("  - " + err)
+    for fork in v.forks:
+        print("  ~ " + fork)
+    if v.forks:
+        print("          不是篡改：0.5.0 之前的版本在上一条记录特别大时会找不到链尾，序号从旧链头重新开始。升级后不再发生。")
     return 0 if v.ok else 1
 
 

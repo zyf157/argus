@@ -173,6 +173,37 @@ class DashboardApiTests(TempHome):
         self.assertEqual(status, 200)
         self.assertEqual(len(json.loads(body)["findings"]), 22)
 
+    def test_live_events_in_a_log_whose_chain_forked(self):
+        """链分叉过的日志序号不单调：按位置找"游标之后"的事件，不会把旧支线里序号更大的记录当成新到的。"""
+        from argus import hookrunner
+        from argus.store import AuditLog, record_hash
+        payload = {"hook_event_name": "PreToolUse", "session_id": "sess_fork", "tool_name": "Bash", "tool_input": {"command": "echo hi"},
+                   "cwd": "C:/x", "permission_mode": "default", "tool_use_id": "cf1"}
+        hookrunner.run(json.dumps(payload).encode("utf-8"), data_dir=self.home, alerts=False)
+        path = AuditLog(self.home).event_files()[-1]
+        lines = path.read_text(encoding="utf-8").splitlines()
+        parent, rec = json.loads(lines[0]), json.loads(lines[-1])
+        self.assertEqual(rec["session"], "sess_fork")
+        rec.update(seq=parent["seq"] + 1, prev=parent["hash"])          # 改成从 #1 续写：演示数据里 #3–#53 成了另一条支线
+        stored = rec.pop("hash")                                        # 哈希覆盖整条记录（不含旧的哈希字段）
+        rec["hash"] = record_hash(parent["hash"], rec)
+        self.assertNotEqual(rec["hash"], stored)
+        lines[-1] = json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        def ready(d):
+            return any(s["id"] == "sess_fork" for s in d["sessions"]) and d["integrity"].get("forks")
+        data = self.wait_until("/api/overview", ready)
+        self.assertTrue(data["integrity"]["ok"], data["integrity"])
+        self.assertEqual(len(data["integrity"]["forks"]), 1)
+        self.assertEqual(data["head_seq"], 2)                           # 链头是最后写的那条
+        self.assertEqual(json.loads(self.get("/api/events?after=2")[1])["events"], [])
+        payload["tool_use_id"], payload["session_id"] = "cf2", "sess_fork2"
+        hookrunner.run(json.dumps(payload).encode("utf-8"), data_dir=self.home, alerts=False)
+        self.wait_until("/api/overview", lambda d: d["head_seq"] == 3)
+        events = json.loads(self.get("/api/events?after=2")[1])["events"]
+        self.assertEqual([e["session"] for e in events], ["sess_fork2"])
+
     def test_coverage_endpoint(self):
         status, body, _ = self.get("/api/coverage")
         self.assertEqual(status, 200)
