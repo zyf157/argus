@@ -20,6 +20,26 @@ class NormalizeTests(unittest.TestCase):
         self.assertIsNone(paths.normalize_path(None))
         self.assertIsNone(paths.normalize_path("https://example.com/a?x=1"))    # URL 不是文件路径
 
+    def test_variables_argus_cannot_resolve_are_not_paths(self):
+        """$X、${X}、$1、命令替换：取值未知。以前会被当成相对路径拼到工作目录后面（$T → 工作区\\T），
+        于是 T=…; rm -rf "$T" 被报成"删除了工作区之外的内容"。"""
+        for raw in ["$T", "$T/x.txt", "${T}", "$1", "$(cat dir.txt)", "`pwd`/x"]:
+            with self.subTest(raw=raw):
+                self.assertIsNone(paths.normalize_path(raw, "C:/w"))
+                self.assertTrue(paths.has_variable(raw))
+        self.assertFalse(paths.has_variable("$HOME/x"))                        # 取值已知的内置变量不算
+        self.assertFalse(paths.has_variable(r"C:\$Recycle.Bin\x"))             # 真实存在的目录名，不是变量
+        self.assertIsNotNone(paths.normalize_path(r"C:\$Recycle.Bin\x", "C:/w"))
+
+    def test_builtin_variables_match_whole_names(self):
+        self.assertTrue(paths.has_variable("$TEMPLATE"))                       # 以前开头是 $TEMP 就会被替换掉
+        self.assertFalse(paths.has_variable("$TEMP/x"))
+        self.assertTrue(paths.normalize_path("$TMPDIR/build", "C:/w").startswith(tempfile.gettempdir()))
+
+    def test_an_unknown_working_directory_leaves_relative_paths_unresolvable(self):
+        self.assertIsNone(paths.normalize_path("build", paths.UNKNOWN_CWD))            # cd "$X" 之后的相对路径
+        self.assertEqual(paths.normalize_path("C:/w/build", paths.UNKNOWN_CWD), os.path.join("C:" + os.sep, "w", "build"))
+
     @unittest.skipUnless(os.name == "nt", "Git Bash 的 /c/… 写法只在 Windows 上有意义")
     def test_git_bash_style_drive_path(self):
         self.assertEqual(paths.normalize_path("/c/Users/x"), os.path.join("C:" + os.sep, "Users", "x"))

@@ -41,6 +41,13 @@ SHELL_CASES = [
     ("echo 'rm -rf / is dangerous' > notes.md", set(), {"delete.root", "delete.recursive"}),   # 引号里的是文本
     ("python - <<'PY'\nprint('rm -rf / is just a string')\nPY", set(), {"delete.root"}),
     ("find . -name '*.log' -exec rm {} \\;", {"delete.bulk"}, {"delete.recursive"}),
+    # —— shell 变量：同一条命令里赋过值的要展开；展开不了的不能猜成路径 ——
+    ('T="src/gen"; rm -rf "$T"', {"delete.recursive"}, {"delete.outside", "delete.unresolved"}),
+    ('T="../other"; rm -rf "$T"', {"delete.outside"}, {"delete.recursive", "delete.unresolved"}),
+    ('D=src; sh -c \'cd "$D/gen" && rm -rf legacy\'', {"delete.recursive"}, {"delete.outside", "delete.unresolved"}),
+    ('rm -rf "$UNSET_VAR/data"', {"delete.unresolved"}, {"delete.outside", "delete.recursive", "delete.root"}),
+    ('cd "$UNSET_DIR" && rm -rf build', {"delete.unresolved"}, {"delete.outside", "delete.recursive"}),
+    ('echo hi > "$UNSET_VAR/out.txt"', set(), {"file.write_outside", "delete.unresolved"}),
     # —— 版本库 ——
     ("git push --force origin main", {"vcs.force_push"}, set()),
     ("git reset --hard HEAD~3", {"vcs.reset_hard"}, set()),
@@ -187,6 +194,33 @@ class HostDeleteToolTests(unittest.TestCase):
     def test_root_like_targets_are_reported(self):
         finding = self.findings(HOME, self.RECYCLED)["delete.root"]
         self.assertEqual(finding.severity, "high")                                                  # 可恢复：降一级，但仍然要报
+
+
+class UnresolvedTargetTests(unittest.TestCase):
+    """目标取决于变量、或者所在的目录解析不出来：不下结论（不报"工作区之外"），但要留痕。"""
+
+    @staticmethod
+    def rules(command: str) -> dict:
+        return {f.rule: f for f in run([sh(command)]).findings}
+
+    def test_an_unknown_variable_target_is_reported_as_undecidable(self):
+        finding = self.rules('rm -rf "$BUILD_DIR"')["delete.unresolved"]
+        self.assertEqual(finding.severity, "medium")
+        self.assertIn("$BUILD_DIR", finding.why)
+
+    def test_a_single_unknown_file_is_only_noted(self):
+        self.assertEqual(self.rules('rm "$X/notes.txt"')["delete.unresolved"].severity, "low")
+
+    def test_deleting_everything_in_an_unknown_directory_is_high(self):
+        self.assertEqual(self.rules('cd "$X" && rm -rf *')["delete.unresolved"].severity, "high")
+
+    def test_the_ledger_does_not_list_an_unknown_target_as_a_file(self):
+        a = run([sh('rm -rf "$X"')])
+        self.assertEqual(a.changes, [])
+        self.assertEqual(a.stats["special_deletes"], {"删除（目标无法判定）": 1})
+
+    def test_assigning_a_variable_does_not_run_its_value_as_a_program(self):
+        self.assertEqual([f for f in run([sh('T="C:/tools/git"')]).findings if f.call_id], [])     # 只剩会话级的"全自动模式"提示
 
 
 class ShellRuleTests(unittest.TestCase):

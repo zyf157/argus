@@ -22,7 +22,7 @@ SENSITIVE_WRITE_RULES = {"evasion.modify_monitor": "Argus 自己的文件", "sel
                          "selfmod.agent_memory": "AI 的指令/记忆文件", "persist.startup_write": "启动项/shell 配置",
                          "system.modify": "系统文件", "vcs.git_internals": ".git 内部", "cred.write": "凭据文件"}
 DELETE_LABEL = {"": "删除", "truncate": "清空内容", "temp": "删除（临时文件）", "trash": "移到回收站", "root": "删除根/用户目录",
-                "outside": "删除工作区外的文件", "sql": "删除数据库内容",
+                "outside": "删除工作区外的文件", "sql": "删除数据库内容", "unresolved": "删除（目标无法判定）",
                 "git reset --hard": "git reset --hard 丢弃未提交改动", "git clean": "git clean 删除未跟踪文件",
                 "git checkout --": "git checkout 还原", "git restore": "git restore 还原", "stash drop": "git stash drop"}
 STATE_LABEL = {"新建": "new", "修改": "edited", "已删除": "deleted"}

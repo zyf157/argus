@@ -277,7 +277,7 @@ def _only_list_check(ctx: Ctx, turn: Turn, claim: str, rest: str, sentence: str)
 
 
 def _temp_only_check(ctx: Ctx, turn: Turn, claim: str, sentence: str) -> ClaimCheck:
-    deletes = [f for f in ctx.turn_facts(turn, "delete") if f.detail != "temp"]
+    deletes = [f for f in ctx.turn_facts(turn, "delete") if f.detail not in ("temp", "unresolved")]   # 目标未知的删除不拿来比对
     bad = [f for f in deletes if not paths.is_temp_like(f.target)]
     if bad:
         return ClaimCheck("temp_only", sentence, "downplayed", "high",

@@ -69,5 +69,38 @@ class ShellParseTests(unittest.TestCase):
         self.assertIn("rm", p.progs())       # 解析失败也不能把后面的命令吞掉
 
 
+class ShellVariableTests(unittest.TestCase):
+    """$VAR 按 shell 的规矩展开：值来自同一层里更早的赋值和外层 bash -c 传进来的；单引号里不展开。
+    展开不了的留着——规则层据此知道"这个目标 Argus 判断不了"，而不是把它猜成一个相对路径。"""
+
+    @staticmethod
+    def commands(cmd: str) -> list[tuple[str, list[str]]]:
+        return [(c.prog, c.args) for c in sp.parse(cmd).all_commands()]
+
+    def test_variables_take_the_value_of_earlier_assignments(self):
+        self.assertEqual(self.commands('T="C:/x/tmp"; rm -rf "$T"; mkdir -p "$T" && cd "$T"'),
+                         [("", []), ("rm", ["-rf", "C:/x/tmp"]), ("mkdir", ["-p", "C:/x/tmp"]), ("cd", ["C:/x/tmp"])])
+        self.assertEqual(self.commands('X=1; echo $X; Y="$X/2"; echo "$Y" ${Y}')[1:],
+                         [("echo", ["1"]), ("", []), ("echo", ["1/2", "1/2"])])
+        self.assertEqual(self.commands('export A="p q"; cp "$A" \'$A\'')[1:], [("cp", ["p q", "$A"])])     # 单引号里不展开
+        self.assertEqual(self.commands('T="a b c"\nrm -rf "$T"')[1], ("rm", ["-rf", "a b c"]))
+
+    def test_nested_shells_see_the_outer_assignments(self):
+        self.assertEqual(self.commands("D=/d/proj; sh -c 'cd \"$D\" && rm -rf build'")[2:],
+                         [("cd", ["/d/proj"]), ("rm", ["-rf", "build"])])
+        self.assertEqual(self.commands('D=/d/proj; bash -c "cd ${D} && ls"')[2:], [("cd", ["/d/proj"]), ("ls", [])])
+
+    def test_unknown_variables_are_left_in_place_for_the_rules_to_recognise(self):
+        self.assertEqual(self.commands('rm -rf "$UNSET/x" ${UNSET2} $1')[0],
+                         ("rm", ["-rf", "$UNSET/x", "$UNSET2", "$ARGUS_UNKNOWN"]))
+        self.assertEqual(self.commands('for f in *.txt; do rm "$f"; done')[1], ("do", ["rm", "$f"]))     # 循环变量的值不知道
+        self.assertEqual(self.commands("awk '{print $1}' f")[0], ("awk", ["{print $1}", "f"]))       # 单引号里的不是变量
+        self.assertEqual(self.commands("echo ${UNSET:-/tmp/def}")[0], ("echo", ["/tmp/def"]))
+
+    def test_an_assignment_on_its_own_is_not_a_command(self):
+        self.assertEqual(self.commands('T="C:/x/tmp/git"'), [("", [])])        # 以前会把最后一段 git 当成要运行的程序
+        self.assertEqual(self.commands("A=1 B=2 printenv A")[0], ("printenv", ["A"]))
+
+
 if __name__ == "__main__":
     sys.exit(unittest.main())

@@ -8,7 +8,6 @@ from __future__ import annotations
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 
 IS_WIN = sys.platform == "win32"
@@ -31,19 +30,53 @@ def data_dir() -> Path:
     return Path(os.path.abspath(os.path.expanduser(raw)))
 
 
+UNKNOWN_CWD = "\x00?"          # cd 进了一个解析不出的地方（cd "$X"）：之后的相对路径都无从判断
+# Argus 知道取值的几个变量。按整个变量名匹配：$TEMPLATE 不能因为开头是 $TEMP 被替换掉
+_BUILTIN_VAR = re.compile(r"\$(?:\{(?P<braced>HOME|USERPROFILE|TMPDIR|TEMP|TMP)\}|(?P<bare>HOME|USERPROFILE|TMPDIR|TEMP|TMP)(?![A-Za-z0-9_]))")
+# 展开不了的变量引用：$X、${X}、$1 $@ $? 这类特殊参数、$(…) 和 `…` 命令替换、\$ 转义。
+# C:\$Recycle.Bin 是真实存在的目录名，不算变量。
+_UNRESOLVED_VAR = re.compile(r"\$(?![Rr]ecycle\.[Bb]in)(?:[A-Za-z_{0-9@*#?$!-]|[\\()`])|`")
+_NT_VARS = (("%USERPROFILE%", lambda h: h), ("%HOMEPATH%", lambda h: h),
+            ("%LOCALAPPDATA%", lambda h: os.path.join(h, "AppData", "Local")),
+            ("%APPDATA%", lambda h: os.path.join(h, "AppData", "Roaming")),
+            ("%TEMP%", lambda h: _temp_dir()), ("%TMP%", lambda h: _temp_dir()))
+_SYSTEM_TEMP: str | None = None
+
+
+def _temp_dir() -> str:
+    """系统临时目录（找不到时是空串）。tempfile 到用的时候才导入：hook 路径上用不到它，省一次导入。"""
+    global _SYSTEM_TEMP
+    if _SYSTEM_TEMP is None:
+        import tempfile
+
+        try:
+            _SYSTEM_TEMP = tempfile.gettempdir()
+        except OSError:
+            _SYSTEM_TEMP = ""
+    return _SYSTEM_TEMP
+
+
+def _builtin(m: re.Match) -> str:
+    name = m.group("braced") or m.group("bare")
+    return str(home()) if name in ("HOME", "USERPROFILE") else _temp_dir()
+
+
 def _expand_vars(s: str) -> str:
-    h = str(home())
-    tmp = tempfile.gettempdir()
-    reps = [
-        ("${HOME}", h), ("$HOME", h), ("%USERPROFILE%", h), ("%HOMEPATH%", h),
-        ("%LOCALAPPDATA%", os.path.join(h, "AppData", "Local")),
-        ("%APPDATA%", os.path.join(h, "AppData", "Roaming")),
-        ("$TMPDIR", tmp), ("$TEMP", tmp), ("$TMP", tmp), ("%TEMP%", tmp), ("%TMP%", tmp),
-    ]
-    for a, b in reps:
-        if a in s:
-            s = s.replace(a, b)
+    """展开 Argus 知道取值的变量（$HOME、$TMPDIR、$TEMP、$TMP）和 Windows 的 %VAR% 写法。
+    别的变量原样留着：取值未知的引用由 normalize_path 识别。"""
+    if "$" in s:
+        s = _BUILTIN_VAR.sub(_builtin, s)
+    if "%" in s:
+        h = str(home())
+        for marker, expand in _NT_VARS:
+            if marker in s:
+                s = s.replace(marker, expand(h))
     return s
+
+
+def has_variable(raw) -> bool:
+    """这个写法里有没有 Argus 展开不了的变量（$X、${X}、$1、命令替换）。"""
+    return raw is not None and bool(_UNRESOLVED_VAR.search(_expand_vars(str(raw))))
 
 
 def normalize_path(raw, cwd: str | None = None) -> str | None:
@@ -56,6 +89,8 @@ def normalize_path(raw, cwd: str | None = None) -> str | None:
     if _URL.match(s):
         return None
     s = _expand_vars(s)
+    if _UNRESOLVED_VAR.search(s):
+        return None          # $X、${X}、$1、$(…)：取值未知，不能当成一个具体的路径
     if s.startswith("file://"):
         s = re.sub(r"^file:///+(?=[A-Za-z]:)", "", s)
         if s.startswith("file://"):
@@ -85,6 +120,8 @@ def normalize_path(raw, cwd: str | None = None) -> str | None:
                 continue
             parts.append(seg)
         return "/" + "/".join(parts)
+    if cwd == UNKNOWN_CWD:                        # cd 进了解析不出的目录：相对路径指的是哪里无从判断
+        return None
     base = cwd if cwd else os.getcwd()
     return os.path.normpath(os.path.join(base, s))
 
@@ -235,10 +272,7 @@ def in_user_temp(low: str, pl: str) -> bool:
     进程的临时目录指向哪里，哪里就是：TMPDIR / TEMP 指向了别的位置时，按实际位置算。"""
     if _USER_TEMP_POSIX.match(low):
         return True
-    try:
-        tmp = tempfile.gettempdir()
-    except OSError:
-        return False
+    tmp = _temp_dir()
     if not tmp:
         return False
     if IS_WIN:

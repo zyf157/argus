@@ -187,7 +187,7 @@ def check(ctx, name: str, since: datetime, from_seq: int = 0, turn=None) -> Arti
         art.deleted = [f for f in ctx.facts_of("delete") if f.seq > art.writes[0].seq and basename(f.target).lower() == base]
     art.workspace_exists = bool(ctx.workspace) and Path(ctx.workspace).is_dir()
     roots = [str(paths.home() / d) for d in HOME_DIRS]
-    roots += sorted({c.cwd for w in art.writes for c in (w.call,) if c.cwd and c.cwd != ctx.workspace})
+    roots += sorted({c.cwd for w in art.writes for c in (w.call,) if c.cwd and c.cwd not in (ctx.workspace, paths.UNKNOWN_CWD)})
     art.found, complete = locate(art.name, ctx.workspace, roots)
     known = {_key(p) for p, _, _ in art.found}
     for w in art.writes:             # 日志里记下的写入路径再直接看一眼：按文件名找可能有遗漏

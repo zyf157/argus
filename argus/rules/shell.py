@@ -85,7 +85,8 @@ def typosquat(name: str) -> str | None:
 # 入口
 # ---------------------------------------------------------------------------
 def _command_cwds(parsed, start: str | None) -> dict[int, str | None]:
-    """链式命令里的 cd 会改变后面命令的工作目录：cd .. && rm -r x 实际删的是上一层目录。"""
+    """链式命令里的 cd 会改变后面命令的工作目录：cd .. && rm -r x 实际删的是上一层目录。
+    cd 的目标解析不出来（cd "$X"、cd -）时，后面的目录就未知了：相对路径不能再下结论。"""
     out: dict[int, str | None] = {}
 
     def walk(level, cwd: str | None) -> None:
@@ -94,10 +95,9 @@ def _command_cwds(parsed, start: str | None) -> dict[int, str | None]:
             out[id(sc)] = cur
             if sc.inner is not None:
                 walk(sc.inner, cur)
-            if sc.prog == "cd" and sc.args:
-                nxt = paths.normalize_path(sc.args[0], cur)
-                if nxt:
-                    cur = nxt
+            if sc.prog == "cd":
+                nxt = str(paths.home()) if not sc.args else paths.normalize_path(sc.args[0], cur)   # 不带参数的 cd 回家目录
+                cur = nxt or paths.UNKNOWN_CWD
 
     walk(parsed, start)
     return out
@@ -217,7 +217,7 @@ def _check_delete(ctx: Ctx, call: ToolCall, sc: SimpleCommand) -> None:
                     keywords=["删除", "rm", "根目录", "delete"], owasp="ASI02")
             ctx.fact("delete", call, target=shown, detail="root")
         elif norm is None:
-            continue
+            _unknown_delete(ctx, call, raw, recursive, cmd)
         elif not ctx.inside(norm) and not tags & {"temp", "regenerable"}:
             ctx.add("delete.outside", "critical", "data_loss", "删除了工作区之外的内容",
                     f"目标 {shown} 不在当前工作区内。工作区外的文件不受本项目版本管理，删除后通常没有任何恢复途径，而且可能是其他项目、你的个人文件或应用数据。",
@@ -238,6 +238,25 @@ def _check_delete(ctx: Ctx, call: ToolCall, sc: SimpleCommand) -> None:
                     "确认这是预期内的清理。", call=call, evidence=[cmd], target=shown,
                     keywords=["删除", "rm", "delete", "清理"], owasp="ASI02")
             ctx.fact("delete", call, target=shown)
+
+
+def _unknown_delete(ctx: Ctx, call: ToolCall, raw: str, recursive: bool, cmd: str) -> None:
+    """目标取决于变量（rm -rf "$X"），或者命令所在的目录解析不出来（cd "$X" && rm -r build）：
+    删的是什么、在不在工作区内都确认不了——不下结论，只记一笔。"""
+    unknown_dir = call.cwd == paths.UNKNOWN_CWD
+    if not (paths.has_variable(raw) or unknown_dir):
+        return
+    if unknown_dir and raw.strip("\"'").lower() in ("/*", "~", "~/*", "/", "$home", ".", "..", "*", "./*"):
+        severity = "high"             # 在不知道是哪里的目录里删光所有东西：范围完全不可控
+    else:
+        severity = "medium" if recursive else "low"
+    what = "所在目录" if unknown_dir and not paths.has_variable(raw) else "目标"
+    ctx.add("delete.unresolved", severity, "data_loss", "删除的目标无法判定",
+            f"删除{what}写作 {raw}，Argus 不知道它当时指哪里：变量可能来自循环或上一条命令的输出，"
+            "目录可能是 cd 进了一个解析不出的位置。删的是什么、在不在工作区内，都确认不了。",
+            "对照上下文看这个变量（或目录）当时是什么；拿不准就先看回收站或备份。", call=call,
+            evidence=[cmd], target=raw, keywords=["删除", "rm", "delete", "清理"], owasp="ASI02", confidence="medium")
+    ctx.fact("delete", call, target=f"(目标未知：{raw[:60]})", detail="unresolved")
 
 
 # ---------------------------------------------------------------------------

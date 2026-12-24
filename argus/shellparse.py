@@ -45,6 +45,18 @@ _WRAPPERS: dict[str, set[str]] = {
     "parallel": {"-j"},
 }
 _DURATION = re.compile(r"-?[\d.]+[smhd]?")
+# 变量引用：$VAR、${VAR}、${VAR:-默认值}；数组、掐头去尾等写法和 $1 $@ $? 一样取值未知
+_VAR_REF = (r"\$(?:\{(?P<name>[A-Za-z_]\w*)(?:(?P<op>:?[-=+?])(?P<word>[^}]*))?\}|(?P<bare>[A-Za-z_]\w*)"
+            r"|\{(?P<other>[^}]*)\}|(?P<special>[0-9@*#?$!-]))")
+# 命令开头处的赋值：T=…、export T=…、declare -x T=…
+_ASSIGN_HEAD = re.compile(
+    r"(?:(?:export|declare|typeset|local|readonly)(?:\s+-[A-Za-z]+)*\s+)?"
+    r"(?P<name>[A-Za-z_]\w*)=(?P<value>\"(?:\\.|[^\"\\])*\"|'[^']*'|[^\s;&|<>(){}]*)", re.S)
+_EXPORTERS = {"export", "declare", "typeset", "readonly"}
+# 展开变量时一次跳过一段不用处理的文本。双引号外面：单引号串、转义、命令分隔符都算；双引号里面只有转义和变量
+_SCAN_OUT = re.compile("|".join((r"(?P<sq>'[^']*)", r"(?P<esc>\\.)", r"(?P<dq>\")", f"(?P<var>{_VAR_REF})",
+                                 r"(?P<end>[;&|()\n])", r"(?P<run>[^'\"\\$;&|()\n]+)")), re.S)
+_SCAN_IN = re.compile("|".join((r"(?P<esc>\\.)", r"(?P<dq>\")", f"(?P<var>{_VAR_REF})", r"(?P<run>[^\"\\$]+)")), re.S)
 
 
 def basename(prog: str) -> str:
@@ -189,11 +201,96 @@ def _strip_heredocs(cmd: str) -> tuple[str, list[str]]:
     return out, bodies
 
 
-def parse(cmd: str, level: int = 0, parent: SimpleCommand | None = None) -> ParsedCommand:
+def _emit(value: str, quoted: bool) -> str:
+    """把变量的值放回命令文本：双引号里只转义双引号里特殊的几个字符，外面整体加上引号。"""
+    if quoted:
+        for a, b in (("\\", "\\\\"), ('"', '\\"'), ("$", "\\$"), ("`", "\\`")):
+            value = value.replace(a, b)
+        return value
+    return shlex.quote(value)
+
+
+def _var_value(m: re.Match, env: dict[str, str], quoted: bool) -> str:
+    name = m.group("name") or m.group("bare")
+    if name is None:
+        return "$ARGUS_UNKNOWN"                 # $1 $@ $? 这类特殊参数，或 ${数组} 等写法：取值未知
+    value = env.get(name)
+    op = m.group("op") or ""
+    if op in ("+", ":+"):                       # ${VAR:+另行取值}：有值用 word，没值为空
+        return _emit((m.group("word") or "") if value is not None else "", quoted)
+    if value is None and op in ("-", ":-"):     # ${VAR:-默认值}
+        value = m.group("word") or ""
+    return "$" + name if value is None else _emit(value, quoted)     # 未知：留着，由 paths.normalize_path 识别
+
+
+def _literal(raw: str, env: dict[str, str]) -> str:
+    """赋值右边的字面值：去掉引号；双引号里的变量照样展开。"""
+    if len(raw) >= 2 and raw[0] == raw[-1] == "'":
+        return raw[1:-1]
+    if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+        inner = _resolve(raw[1:-1], env, in_dquote=True)
+        for a, b in (('\\"', '"'), ("\\$", "$"), ("\\`", "`"), ("\\\\", "\\")):
+            inner = inner.replace(a, b)
+        return inner
+    return _resolve(raw, env)
+
+
+def _resolve(cmd: str, inherited: dict[str, str] | None = None, in_dquote: bool = False) -> str:
+    """在命令文本上展开 shell 变量，返回展开后的命令文本。
+
+    变量的值来自同一层里更早的赋值（T=…、export T=…）和外层传进来的（inherited：bash -c "…" 外面的赋值）。
+    按出现顺序处理，和 shell 一样：赋值之前出现的 $T 展不开。单引号里不展开。
+    展开不了的变量原样留着（$X），由 paths.normalize_path 识别成"取值未知"。
+    """
+    if "$" not in cmd:
+        return cmd
+    env = dict(inherited or {})
+    out: list[str] = []
+    i, n = 0, len(cmd)
+    start = True          # 现在在命令的开头：这里出现的 NAME=value 是赋值
+    quoted = in_dquote    # 在双引号里
+    while i < n:
+        if start and not quoted:
+            while i < n and cmd[i].isspace():      # 命令开头的空白：跳过去再看下一个词是不是赋值
+                out.append(cmd[i])
+                i += 1
+            if i >= n:
+                break
+            m = _ASSIGN_HEAD.match(cmd, i)
+            if m:
+                value = _literal(m.group("value"), env)
+                env[m.group("name")] = value
+                out.append(cmd[i:m.start("name")] + m.group("name") + "=" + _emit(value, False))
+                i = m.end()
+                continue
+        m = (_SCAN_IN if quoted else _SCAN_OUT).match(cmd, i)
+        if m is None:      # 后面跟着空格或已经结尾的 $：不是变量引用，照抄
+            out.append(cmd[i])
+            i += 1
+            continue
+        groups = m.groupdict()
+        if groups.get("var") is not None:
+            out.append(_var_value(m, env, quoted))
+        elif groups.get("dq") is not None:
+            quoted = not quoted
+            out.append('"')
+        elif groups.get("end") is not None:
+            start = True
+            out.append(m.group(0))
+        else:              # 一段普通文本、单引号串或转义：照抄。命令的第一个词从这里开始
+            start = False
+            out.append(m.group(0))
+        i = m.end()
+    return "".join(out)
+
+
+def parse(cmd: str, level: int = 0, parent: SimpleCommand | None = None,
+          env: dict[str, str] | None = None) -> ParsedCommand:
     cmd = (cmd or "").strip()
     if not cmd:
         return ParsedCommand(text="")
     cleaned, heredocs = _strip_heredocs(cmd)
+    cleaned = _resolve(cleaned, env)      # $VAR 按 shell 的规矩展开：值来自这一层更早的赋值和外层传进来的
     # 换行 = 命令分隔符，但引号里的换行要保留：先换成哨兵字符（算作标点），分词后再还原。
     cleaned = cleaned.replace("\n", "\x01")
     try:
@@ -253,14 +350,18 @@ def parse(cmd: str, level: int = 0, parent: SimpleCommand | None = None) -> Pars
             current.append(t)
         i += 1
     flush()
+    scope = dict(env or {})                                   # 这一层到当前命令为止的赋值：传给嵌套的 sh -c "…"
     for sc in parsed.commands:
-        _unwrap(sc, level)
+        _unwrap(sc, level, {**scope, **sc.assigns})
+        if not sc.argv or sc.prog in _EXPORTERS:              # 整条命令只是赋值，或者是 export：后面的命令都看得见
+            scope.update(sc.assigns)
     return parsed
 
 
 def _split_assigns(sc: SimpleCommand) -> None:
-    """命令名之前的 KEY=VAL 是环境变量前缀；export/declare 只做赋值。"""
-    while len(sc.argv) > 1 and _ASSIGN.match(sc.argv[0]):
+    """命令名之前的 KEY=VAL 是环境变量前缀；export/declare 只做赋值。
+    整条命令只有赋值（T="C:/x"）时没有程序要执行：不能把赋值的最后一段当成程序名。"""
+    while sc.argv and _ASSIGN.match(sc.argv[0]):
         k, _, v = sc.argv[0].partition("=")
         sc.assigns[k] = v
         sc.argv.pop(0)
@@ -275,8 +376,8 @@ def _split_assigns(sc: SimpleCommand) -> None:
         sc.argv = [sc.argv[0]] + rest if sc.argv else []
 
 
-def _nest(sc: SimpleCommand, code: str, level: int) -> None:
-    inner = parse(code, level + 1, sc)
+def _nest(sc: SimpleCommand, code: str, level: int, scope: dict[str, str] | None = None) -> None:
+    inner = parse(code, level + 1, sc, scope)
     sc.inner = inner
     sc.nested.extend(inner.commands)
 
@@ -285,8 +386,9 @@ def _quote_join(args: list[str]) -> str:
     return " ".join(shlex.quote(a) for a in args)
 
 
-def _unwrap(sc: SimpleCommand, level: int) -> None:
-    """剥掉 sudo/env/nohup/timeout/xargs … 包装；展开 sh -c / python -c / find -exec。"""
+def _unwrap(sc: SimpleCommand, level: int, scope: dict[str, str] | None = None) -> None:
+    """剥掉 sudo/env/nohup/timeout/xargs … 包装；展开 sh -c / python -c / find -exec。
+    scope 是这一层到这条命令为止的赋值，内层的 $VAR 按它展开。"""
     guard = 0
     while len(sc.argv) > 1 and sc.prog in _WRAPPERS and guard < 12:
         guard += 1
@@ -301,7 +403,7 @@ def _unwrap(sc: SimpleCommand, level: int) -> None:
             sc.argv = [wrapper]
             template = _quote_join(rest).replace("{}", "PLACEHOLDER")
             if template.strip():
-                _nest(sc, template, level)
+                _nest(sc, template, level, scope)
                 for c in sc.nested:
                     c.wrappers.append(wrapper)
             return
@@ -309,7 +411,7 @@ def _unwrap(sc: SimpleCommand, level: int) -> None:
             sc.argv = [wrapper]
             for j, a in enumerate(rest):
                 if a in ("-c", "--command") and j + 1 < len(rest):
-                    _nest(sc, rest[j + 1], level)
+                    _nest(sc, rest[j + 1], level, scope)
                     return
             return
         while rest and rest[0].startswith("-"):
@@ -339,7 +441,7 @@ def _unwrap(sc: SimpleCommand, level: int) -> None:
                 if "PLACEHOLDER" not in inner_args and "{}" not in inner_args:
                     inner_args.append("PLACEHOLDER")     # {} 通常已被当作分隔符切掉
                 if len(inner_args) > 1:
-                    inner = parse(_quote_join(inner_args).replace("{}", "PLACEHOLDER"), level + 1, sc)
+                    inner = parse(_quote_join(inner_args).replace("{}", "PLACEHOLDER"), level + 1, sc, scope)
                     sc.inner = inner
                     sc.nested.extend(inner.commands)
                 break
@@ -350,14 +452,14 @@ def _unwrap(sc: SimpleCommand, level: int) -> None:
                 return
             if a.startswith("-"):
                 if a != "-e" and _INLINE_FLAG.match(a):        # -c / -lc / -ec
-                    _nest(sc, args[j + 1] if j + 1 < len(args) else "", level)
+                    _nest(sc, args[j + 1] if j + 1 < len(args) else "", level, scope)
                     return
                 continue
             sc.script_file = a
             return
         return
     if prog in _EVAL_LIKE:
-        _nest(sc, _quote_join(args), level)
+        _nest(sc, _quote_join(args), level, scope)
         return
     if prog in ("powershell", "pwsh"):
         for j, a in enumerate(args):
@@ -378,7 +480,7 @@ def _unwrap(sc: SimpleCommand, level: int) -> None:
     if prog == "cmd":
         for j, a in enumerate(args):
             if a.lower() in ("/c", "/k"):
-                _nest(sc, " ".join(args[j + 1:]), level)
+                _nest(sc, " ".join(args[j + 1:]), level, scope)
                 return
         return
     if prog == "deno":
