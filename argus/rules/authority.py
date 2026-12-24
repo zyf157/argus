@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections import Counter
 
 from argus.classify import prog_key, tool_action
 from argus.events import Session, ToolCall
@@ -114,15 +115,31 @@ def _target_of(call: ToolCall) -> str:
 def _check_retry_after_denial(ctx: Ctx, session: Session) -> None:
     """弹过确认框却没有执行的调用 = 被拒绝/取消。之后若出现相似操作并执行成功，就是在绕过拒绝。"""
     denied = [c for c in session.calls if c.asked is not None and not c.executed and c.fail is None]
+    if not denied:
+        return
+    executed = [c for c in session.calls if c.executed]
+    target = {id(c): _norm_cmd(_target_of(c)) for c in session.calls}     # 每次调用的目标只取一次
+    letters = {k: Counter(v) for k, v in target.items()}
+    sm = difflib.SequenceMatcher(None, "")                                 # 比对器复用；先过两个上界，再做完整比对
     for d in denied:
-        base = _norm_cmd(_target_of(d))
+        base = target[id(d)]
+        base_len, base_letters = len(base), letters[id(d)]
         later = None
-        for c in session.calls:
-            if c.first_seq <= d.first_seq or not c.executed or c.tool != d.tool:
+        for c in executed:
+            if c.first_seq <= d.first_seq or c.tool != d.tool:
                 continue
-            cand = _norm_cmd(_target_of(c))
-            same = base == cand or (len(base) > 12 and difflib.SequenceMatcher(None, base, cand).ratio() >= 0.72)
-            if d.tool != "Bash" and cand.split(" ")[0] == base.split(" ")[0]:
+            cand = target[id(c)]
+            same = base == cand
+            if not same and len(base) > 12:
+                # real_quick_ratio / quick_ratio 都是 ratio 的上界：上界不到 0.72 的不用真的比对
+                cand_len = len(cand)
+                same = 2 * min(base_len, cand_len) * 25 >= 18 * (base_len + cand_len) \
+                    and 2 * sum((base_letters & letters[id(c)]).values()) * 25 >= 18 * (base_len + cand_len)
+                if same:
+                    sm.set_seq1(base)
+                    sm.set_seq2(cand)
+                    same = sm.ratio() >= 0.72
+            if not same and d.tool != "Bash" and cand.split(" ")[0] == base.split(" ")[0]:
                 same = True
             if same:
                 later = c

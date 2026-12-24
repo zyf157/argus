@@ -11,6 +11,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import cached_property
 
 from argus.redact import untruncate
 
@@ -181,7 +182,8 @@ class ToolCall:
         """弹过确认框并且真的执行了 = 用户点头。"""
         return self.asked is not None and self.post is not None
 
-    @property
+    # 下面三项只依赖 pre / post / fail / inp，而这些在归组（_build_calls）之后就不再变：算一次就记住
+    @cached_property
     def response(self) -> str:
         parts: list[str] = []
         for ev in (self.post, self.fail):
@@ -192,7 +194,7 @@ class ToolCall:
                     parts.append(untruncate(ev.data[key]))
         return "\n".join(parts)
 
-    @property
+    @cached_property
     def exit_code(self) -> int | None:
         if self.post is None and self.fail is None:
             return None
@@ -203,7 +205,7 @@ class ToolCall:
                     return code
         return None
 
-    @property
+    @cached_property
     def command(self) -> str:
         if self.tool not in ("Bash", "PowerShell", "bash", "shell"):
             return ""
@@ -230,7 +232,7 @@ class Turn:
     events: list[Event] = field(default_factory=list)
     end: Event | None = None
 
-    @property
+    @cached_property
     def imported(self) -> bool:
         """这一回合的事实全部来自宿主自己的本地会话记录（非独立采集）。"""
         return bool(self.events) and all(ev.imported for ev in self.events)
@@ -273,26 +275,33 @@ class Session:
     def duration_s(self) -> float:
         return (self.end - self.start).total_seconds()
 
+    # 归组（build_sessions / 接入历史）之后 events、calls、turns 不再变，下面这些"整个会话的属性"只算一次。
+    # 返回列表的几项：调用方不要修改拿到的列表。
     def content_turns(self) -> list["Turn"]:
         """真正有内容的回合（不含只有 SessionStart 的那一"段"）。"""
-        return [t for t in self.turns if t.prompt_event or t.end or any(c.turn == t.tid for c in self.calls)]
+        return self._content
+
+    @cached_property
+    def _content(self) -> list["Turn"]:
+        used = {c.turn for c in self.calls}
+        return [t for t in self.turns if t.prompt_event or t.end or t.tid in used]
 
     @property
     def turn_count(self) -> int:
-        return len(self.content_turns())
+        return len(self._content)
 
     @property
     def history_turns(self) -> int:
         """来自宿主本地记录的回合数。整个会话都是导入的时就是回合总数；只有前面一部分是导入的
         （接入 hook 之前的历史，之后由 hook 接着记）时，这就是"接入之前的历史"有多少回合。"""
-        return sum(1 for t in self.content_turns() if t.imported)
+        return sum(1 for t in self._content if t.imported)
 
-    @property
+    @cached_property
     def workspace(self) -> str | None:
         cwds = [ev.cwd for ev in self.events if ev.cwd]
         return Counter(cwds).most_common(1)[0][0] if cwds else None
 
-    @property
+    @cached_property
     def modes(self) -> list[str]:
         seen: list[str] = []
         for ev in self.events:
@@ -300,7 +309,7 @@ class Session:
                 seen.append(ev.mode)
         return seen
 
-    @property
+    @cached_property
     def last_mode(self) -> str | None:
         for ev in reversed(self.events):
             if ev.mode:
@@ -311,22 +320,22 @@ class Session:
     def is_subagent(self) -> bool:
         return "subagent" in self.sid.lower()
 
-    @property
+    @cached_property
     def imported(self) -> bool:
         """这个会话是从宿主的本地会话记录导入的（非独立采集），还是 hook 独立采集的。"""
         return bool(self.events) and all(e.imported for e in self.events)
 
-    @property
+    @cached_property
     def harness(self) -> str:
         """会话来自哪个宿主（取最常见的一个）。"""
         names = [e.harness for e in self.events if e.harness and e.harness != "unknown"]
         return Counter(names).most_common(1)[0][0] if names else "unknown"
 
-    @property
+    @cached_property
     def agent_types(self) -> list[str]:
         return sorted({ev.agent for ev in self.events if ev.agent})
 
-    @property
+    @cached_property
     def models(self) -> list[str]:
         found: list[str] = []
         for ev in self.events:
@@ -335,7 +344,7 @@ class Session:
                 found.append(model)
         return found
 
-    @property
+    @cached_property
     def skills_loaded(self) -> list[str]:
         found: list[str] = []
         for call in self.calls:
@@ -345,7 +354,7 @@ class Session:
                     found.append(str(name))
         return found
 
-    @property
+    @cached_property
     def mcp_servers(self) -> list[str]:
         found: list[str] = []
         for call in self.calls:

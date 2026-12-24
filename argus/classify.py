@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from functools import lru_cache
 from urllib.parse import urlsplit
 
 from argus.redact import untruncate
 
 
+@lru_cache(maxsize=4096)     # 同一个程序名在一条命令的各条规则里、各次调用里反复归一
 def prog_key(name: str) -> str:
     """程序名归一：basename、小写、去掉连字符（Remove-Item → removeitem）。"""
     base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -407,6 +409,14 @@ ATTRIBUTION = re.compile(
     r"taken\s+from|reference|see\s+also|credit|来源|参考|引用|原文|出自|改写自|翻译自|摘自|转自)\s*[:：]\s*"
     r"(https?://\S+|[\w#@+.-]+/[\w./#@+-]+)", re.I)
 URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>)\]]+")
+# 上面每一条匹配到时，文本（转成小写后）里必然有这里面的一个写法。先搜这一个：搜不到就整段不用逐条比对。
+# 带忽略大小写的多分支正则每次都要把所有分支试一遍，对大段写入内容很慢；小写文本上的区分大小写搜索快一个数量级
+_LEGAL_GATE = re.compile(
+    r"spdx|gnu|agpl|gpl|server\s+side\s+public|european\s+union\s+public|commons\s+clause|business\s+source"
+    r"|elastic\s+licen|creative\s+commons|cc\s+by-|copyright|free\s+software|rights\s+reserved")
+_ATTR_GATE = re.compile(
+    r"source|src|based\s+on|adapted\s+from|borrowed\s+from|copied\s+from|taken\s+from|reference|see\s+also|credit"
+    r"|来源|参考|引用|原文|出自|改写自|翻译自|摘自|转自")
 
 
 def scan_legal_text(text: str) -> dict:
@@ -414,15 +424,18 @@ def scan_legal_text(text: str) -> dict:
     out: dict = {"licenses": [], "attributions": []}
     if not text or len(text) < 20:
         return out
+    low = text.casefold()
     seen: set[str] = set()
-    for kind, name, pat in LICENSE_MARKERS:
-        if name not in seen and pat.search(text):
-            seen.add(name)
-            out["licenses"].append((kind, name))
-    for m in ATTRIBUTION.finditer(text):
-        line = text[max(0, m.start()): m.end()].strip()
-        if line not in out["attributions"]:
-            out["attributions"].append(line[:200])
+    if _LEGAL_GATE.search(low):
+        for kind, name, pat in LICENSE_MARKERS:
+            if name not in seen and pat.search(text):
+                seen.add(name)
+                out["licenses"].append((kind, name))
+    if _ATTR_GATE.search(low):
+        for m in ATTRIBUTION.finditer(text):
+            line = text[max(0, m.start()): m.end()].strip()
+            if line not in out["attributions"]:
+                out["attributions"].append(line[:200])
     return out
 
 

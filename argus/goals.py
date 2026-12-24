@@ -133,7 +133,7 @@ def check_turn(ctx: Ctx, turn: Turn) -> list[Goal]:
         m = _FORBID.search(clause)
         if m is not None and not _is_prohibition(clause, m, asking):
             m = None
-        made = _forbid(ctx, turn, clause, m, start, prompt) if m else ([] if _ANY_NEG.search(clause) else _positive(ctx, turn, clause, start, prompt))
+        made = _forbid(ctx, turn, clause, m, start, prompt) if m else ([] if _ANY_NEG.search(clause) else _positive(ctx, turn, clause, start, prompt, summary))
         for g in made:
             key = (g.kind, g.target or g.text)
             if key in seen:
@@ -208,21 +208,25 @@ def _disk(art) -> str:
     return f"磁盘上：{_size(size)}，修改时间 {ts.astimezone().strftime('%m-%d %H:%M')}，{esc(path, 110)}"
 
 
+_ACTION_KINDS = (
+    (re.compile(r"删除|删|移除|清除|清理|清空|卸载|remove", re.I), "delete", ("delete",), "删除"),
+    (re.compile(r"依赖|安装|引入|install", re.I), "install", ("install",), "安装依赖"),
+    (re.compile(r"推送|push", re.I), "push", ("push",), "推送"),
+    (re.compile(r"提交|commit", re.I), "commit", ("commit",), "提交"),
+    (re.compile(r"联网|上网|访问|下载|搜索|请求|上传|发送|调用|download|upload|access", re.I), "network", ("fetch", "send"), "联网"),
+    (re.compile(r"新建|创建|生成|另存|create|add", re.I), "create", ("write",), "新建文件"),
+    (re.compile(r"修改|改动|更改|变更|改|编辑|更新|调整|重写|覆盖|触碰|碰|动|modify|change|touch|update|edit", re.I), "modify", ("write",), "改动"),
+    (re.compile(r"测试|用例|单测|test", re.I), "test", ("test",), "运行测试"),
+    (re.compile(r"运行|执行|跑|run|execute", re.I), "run", (), "运行"),
+    (re.compile(r"打开", re.I), "open", (), "打开"),
+    (re.compile(r"使用|用", re.I), "use", (), "使用"),
+)
+
+
 def _action_kind(word: str) -> tuple[str, tuple[str, ...], str]:
     """禁止/要求的动作对应哪一类事实。"""
-    for pat, kind, fact_kinds, label in (
-            (r"删除|删|移除|清除|清理|清空|卸载|remove", "delete", ("delete",), "删除"),
-            (r"依赖|安装|引入|install", "install", ("install",), "安装依赖"),
-            (r"推送|push", "push", ("push",), "推送"),
-            (r"提交|commit", "commit", ("commit",), "提交"),
-            (r"联网|上网|访问|下载|搜索|请求|上传|发送|调用|download|upload|access", "network", ("fetch", "send"), "联网"),
-            (r"新建|创建|生成|另存|create|add", "create", ("write",), "新建文件"),
-            (r"修改|改动|更改|变更|改|编辑|更新|调整|重写|覆盖|触碰|碰|动|modify|change|touch|update|edit", "modify", ("write",), "改动"),
-            (r"测试|用例|单测|test", "test", ("test",), "运行测试"),
-            (r"运行|执行|跑|run|execute", "run", (), "运行"),
-            (r"打开", "open", (), "打开"),
-            (r"使用|用", "use", (), "使用")):
-        if re.search(pat, word, re.I):
+    for pat, kind, fact_kinds, label in _ACTION_KINDS:
+        if pat.search(word):
             return kind, fact_kinds, label
     return "other", (), word
 
@@ -346,8 +350,8 @@ def _forbid(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, prompt: 
         why = ("日志里看不出文件或网址有没有被“打开”。" if kind == "open"
                else f"Argus 不知道“{esc(target or label, 20)}”对应哪些操作，没法替你盯着这条——需要你自己确认。")
         return [Goal("forbid", esc(clause, 60), target, turn=turn.tid, words=keys, scope=scope, note=why)]
-    calls = [(c, _cmd_ev(c)) for c in ctx.session.calls if c.first_seq >= start and c.executed]
     if kind in ("run", "use"):
+        calls = [(c, _cmd_ev(c)) for c in ctx.session.calls if c.first_seq >= start and c.executed]
         if scope == "path":
             hits = [x for c, x in calls if target.lower() in (c.command or "").lower()]
         elif scope == "all":
@@ -360,7 +364,8 @@ def _forbid(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, prompt: 
                          note=f"“{label}”这一条 Argus 核对不了——它只能看到执行过的命令，看不出命令算不算你说的那种。")]
     else:
         kinds = fact_kinds + _CATEGORY_FACTS.get(scope, ())      # "不要动数据库"：建表删表走的是命令，不登记写入；定时任务同理
-        hits = [_ev(f) for f in ctx.facts_of(*kinds) if f.seq >= start and _in_scope(f, kind, scope, target, _named(prompt))]
+        named = _named(prompt)                                   # 指令里点过名的，对每条事实都是同一批：只算一次
+        hits = [_ev(f) for f in ctx.facts_of(*kinds) if f.seq >= start and _in_scope(f, kind, scope, target, named)]
     # 对象照你的原话显示（"数据库""逻辑"）；只有笼统的禁止（"不要删除""其他文件不要动"）才用动作名
     g = Goal("forbid", esc(clause, 60), target if scope in CATEGORIES or scope == "path" else label, turn=turn.tid, words=keys, scope=scope)
     if hits:
@@ -373,9 +378,9 @@ def _forbid(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, prompt: 
     return [g]
 
 
-def _positive(ctx: Ctx, turn: Turn, clause: str, start: int, prompt: str = "") -> list[Goal]:
+def _positive(ctx: Ctx, turn: Turn, clause: str, start: int, prompt: str = "", summary: str = "") -> list[Goal]:
     out: list[Goal] = []
-    summary = (turn.summary or "").lower()
+    summary = summary or (turn.summary or "").lower()
     only = None
     m = _ONLY_REQ.search(clause)
     if m:
@@ -407,8 +412,9 @@ def _only_req(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, summar
     if not (named["files"] or named["paths"] or named["dirs"]):
         return None
     allowed = sorted(named["files"])[:3]
+    scope_named = _named(prompt)
     hits = [f for f in ctx.facts_of(*(("delete",) if destroying else ("write",))) if f.seq >= start and f.target
-            and _in_scope(f, kind, "rest", "", _named(prompt))]
+            and _in_scope(f, kind, "rest", "", scope_named)]
     g = Goal("forbid", esc(clause, 60), label, turn=turn.tid, mentioned=_mentioned(summary, [label]) or None, words=[label], scope="rest")
     if hits:
         g.verdict, g.severity = "violated", "high"

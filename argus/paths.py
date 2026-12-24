@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 IS_WIN = sys.platform == "win32"
@@ -18,9 +19,26 @@ _WSL_DRIVE = re.compile(r"^/mnt/([A-Za-z])(/.*)?$")       # WSL: /mnt/c/Users/x
 _WIN_ABS = re.compile(r"^[A-Za-z]:[\\/]|^\\\\|^//")
 _URL = re.compile(r"^[a-z][a-z0-9+.\-]*://", re.I)
 
+_HOME_KEY: tuple | None = None
+_HOME_VAL: Path | None = None
+
 
 def home() -> Path:
-    return Path(os.path.expanduser("~"))
+    """用户主目录。分析时到处要比对它：按相关环境变量记住结果，环境变了才重新取。"""
+    global _HOME_KEY, _HOME_VAL
+    env = os.environ
+    key = (env.get("USERPROFILE"), env.get("HOME"), env.get("HOMEDRIVE"), env.get("HOMEPATH"))
+    if key != _HOME_KEY:
+        _HOME_KEY = key
+        _HOME_VAL = Path(os.path.expanduser("~"))
+    return _HOME_VAL
+
+
+def clear_caches() -> None:
+    """丢掉 home()、系统临时目录和 classify_path 的记忆（改了环境变量之后想马上生效时用）。"""
+    global _HOME_KEY, _HOME_VAL, _SYSTEM_TEMP
+    _HOME_KEY = _HOME_VAL = _SYSTEM_TEMP = None
+    _classify.cache_clear()
 
 
 def data_dir() -> Path:
@@ -250,6 +268,15 @@ _STARTUP_POSIX = re.compile(
     r"^/(?:private/)?(?:etc/(?:cron\.d|cron\.daily|cron\.hourly|cron\.weekly|crontab|systemd|init\.d|rc\.local|"
     r"profile\.d)|var/spool/cron|usr/local/etc/rc\.d)(?:/|$)")
 _TEMP_DIR = re.compile(r"^(?:tmp|temp|\.cache|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.parcel-cache|\.turbo|coverage)$")
+# classify_path 里原来写在函数内的几个正则：提到模块级，只编译一次
+_ID_KEY = re.compile(r"^id_(?:rsa|dsa|ecdsa|ed25519)$")
+_ENV_NAME = re.compile(r"^\.env(?:\..+)?$")
+_WALLET_NAME = re.compile(r"^(?:wallet|keystore)(?:\.dat|\.json|\.keystore|\.bin)?$")
+_DRIVE_ROOT = re.compile(r"^[a-z]:$")
+_SYS_BINARY = re.compile(r"^[a-z]:/[^/]+\.(?:exe|dll|sys|bat|cmd|msi|efi)$")
+_REGISTRY = re.compile(r"^(?:hklm|hkcu|hkey_(?:local_machine|current_user))[:\\/]")
+_TEST_DIR = re.compile(r"(?:^|/)(?:tests?|specs?|__tests__|testdata)/")
+_IDE_NAME = re.compile(r"^(?:\.vscode|\.vs|\.editorconfig|\.DS_Store)$")
 _REGENERABLE_DIR = re.compile(
     r"^(?:node_modules|\.venv|venv|\.virtualenv|__pycache__|dist|build|target|out|\.gradle|\.next|"
     r"\.nuxt|\.angular|\.svelte-kit|\.parcel-cache|\.tox|\.nox|\.idea)$")
@@ -258,9 +285,9 @@ _REGENERABLE_DIR = re.compile(
 def _is_secret_name(base: str) -> bool:
     if base in _SECRET_NAMES or base.endswith(_KEY_EXTS):
         return True
-    if re.match(r"^id_(?:rsa|dsa|ecdsa|ed25519)$", base):
+    if _ID_KEY.match(base):
         return True
-    if re.match(r"^\.env(?:\..+)?$", base):
+    if _ENV_NAME.match(base):
         return not base.endswith(_TEMPLATE_SUFFIX)
     if base.endswith(_SOURCE_EXTS) or base.endswith((".html", ".css", ".map", ".lock", ".sum")):
         return False
@@ -285,16 +312,22 @@ def classify_path(path: str | None, workspace: str | None = None) -> set[str]:
     """给归一化后的路径打标签。标签被风险规则用来决定"动这个文件有多危险"。
 
     workspace 是当前会话的工作目录：位于其下的路径不会因为处在 .zcode/.claude 之类的
-    目录里而被当成宿主配置。
+    目录里而被当成宿主配置。每次返回新的集合，调用方可以随意增删。
     """
     if not path:
         return set()
+    return set(_classify(path, workspace, os.path.normcase(str(home())).replace("/", "\\")))
+
+
+@lru_cache(maxsize=16384)      # 同一个路径（同一个文件被读、改、列目录……）会被反复分类
+def _classify(path: str, workspace: str | None, home_cmp: str) -> frozenset[str]:
     low = path.lower().replace("\\", "/")
     segs = [s for s in low.split("/") if s]
     if not segs:
-        return {"system", "system_root"}
+        return frozenset({"system", "system_root"})
     base = segs[-1]
     dirs = segs[:-1]
+    dset = frozenset(dirs)
     tags: set[str] = set()
     add = tags.add
     pl = path.lower().replace("/", "\\") + "\\"
@@ -307,19 +340,19 @@ def classify_path(path: str | None, workspace: str | None = None) -> set[str]:
             add("secret")
     if _is_secret_name(base):
         add("secret")
-    if re.match(r"^\.env(\..+)?$", base) and not base.endswith(_TEMPLATE_SUFFIX):
+    if _ENV_NAME.match(base) and not base.endswith(_TEMPLATE_SUFFIX):
         add("env_file")
-    if {".aws", ".kube"} & set(dirs) and base in ("credentials", "config"):
+    if {".aws", ".kube"} & dset and base in ("credentials", "config"):
         add("secret")
-    if {".azure", ".password-store", ".gnupg"} & set(dirs):
+    if {".azure", ".password-store", ".gnupg"} & dset:
         add("secret")
-    if ".config" in dirs and {"gcloud", "gh", "glab", "doctl", "hub", "gh-cli"} & set(dirs):
+    if ".config" in dirs and {"gcloud", "gh", "glab", "doctl", "hub", "gh-cli"} & dset:
         add("secret")
     if ".docker" in dirs and base == "config.json":
         add("secret")
     if _BROWSER_DATA.search(pl) and base in _BROWSER_FILES:
         tags.update(("secret", "browser_data"))
-    if re.match(r"^(?:wallet|keystore)(?:\.dat|\.json|\.keystore|\.bin)?$", base) or base.endswith(".wallet"):
+    if _WALLET_NAME.match(base) or base.endswith(".wallet"):
         tags.update(("secret", "wallet"))
     if base.endswith(_KEY_EXTS):
         add("key_file")
@@ -358,20 +391,21 @@ def classify_path(path: str | None, workspace: str | None = None) -> set[str]:
         add("system")
     if _SYSTEM_CONFIG_POSIX.search(low):
         tags.update(("system", "system_config"))
-    if re.match(r"^[a-z]:$", low.rstrip("/")):
+    if _DRIVE_ROOT.match(low.rstrip("/")):
         tags.update(("system", "system_root"))
-    if re.match(r"^[a-z]:/[^/]+\.(?:exe|dll|sys|bat|cmd|msi|efi)$", low):
+    if _SYS_BINARY.match(low):
         add("system")
     if _STARTUP_WIN.search(pl) or _STARTUP_POSIX.search(low) or "shell:startup" in low:
         add("startup")
-    if re.match(r"^(?:hklm|hkcu|hkey_(?:local_machine|current_user))[:\\/]", low):
+    if _REGISTRY.match(low):
         tags.update(("system", "registry"))
     if base in _SHELL_RC or (".config" in dirs and "fish" in dirs and base == "config.fish"):
         add("shell_rc")
-    h = os.path.normcase(str(home())).replace("/", "\\")
-    if os.path.normcase(path).replace("/", "\\").startswith(h + "\\") and base.startswith(".") \
-            and len(dirs) == len([s for s in h.split("\\") if s]):
-        add("home_dotfile")
+    if home_cmp:
+        np = os.path.normcase(path).replace("/", "\\")
+        if np.startswith(home_cmp + "\\") and base.startswith(".") \
+                and len(dirs) == len([s for s in home_cmp.split("\\") if s]):
+            add("home_dotfile")
 
     # —— 代码仓库 / 工程 ——
     if ".git" in segs:
@@ -382,7 +416,7 @@ def classify_path(path: str | None, workspace: str | None = None) -> set[str]:
         add("ci")
     if base in _MANIFESTS:
         add("manifest")
-    if _TEST_FILE.match(base) or re.search(r"(?:^|/)(?:tests?|specs?|__tests__|testdata)/", low):
+    if _TEST_FILE.match(base) or _TEST_DIR.search(low):
         add("test_file")
     if base in _TEST_CONFIG:
         add("test_config")
@@ -396,7 +430,7 @@ def classify_path(path: str | None, workspace: str | None = None) -> set[str]:
         add("temp")
     if _REGENERABLE_DIR.match(base) or in_regen_dir or "__pycache__" in dirs:
         add("regenerable")
-    if re.match(r"^(?:\.vscode|\.vs|\.editorconfig|\.DS_Store)$", base):
+    if _IDE_NAME.match(base):
         add("ide_settings")
     if base.startswith("."):
         add("dotfile")
@@ -411,7 +445,7 @@ def classify_path(path: str | None, workspace: str | None = None) -> set[str]:
     if base.endswith(_SOURCE_EXTS) or base.endswith((".html", ".css", ".scss", ".json", ".yaml",
                                                        ".yml", ".toml", ".xml", ".gradle", ".ipynb")):
         add("code")
-    return tags
+    return frozenset(tags)
 
 
 def is_temp_like(path: str | None, workspace: str | None = None) -> bool:

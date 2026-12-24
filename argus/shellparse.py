@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import shlex
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=(.*)$", re.S)
 _HEREDOC = re.compile(r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
@@ -85,7 +86,11 @@ class SimpleCommand:
 
     @property
     def prog(self) -> str:
-        return basename(self.argv[0]) if self.argv else ""
+        first = self.argv[0] if self.argv else ""
+        cached = self.__dict__.get("_prog")            # 规则里会反复读程序名：按 argv[0] 记住结果（解析过程中 argv 会变，所以要比一下）
+        if cached is None or cached[0] is not first:
+            cached = self.__dict__["_prog"] = (first, basename(first))
+        return cached[1]
 
     @property
     def args(self) -> list[str]:
@@ -155,7 +160,13 @@ class ParsedCommand:
         return out
 
 
+# 不含引号、转义和任何 shell 语法的命令（ls -la、git status、python -m unittest …）：按空白切分就是 shlex 的结果，不必走它
+_PLAIN = re.compile(r"""^[^\s'";&|<>(){}\\\x01]+(?:[ \t]+[^\s'";&|<>(){}\\\x01]+)*$""")
+
+
 def _tokens(text: str) -> list[str]:
+    if _PLAIN.fullmatch(text):
+        return text.split()
     lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>(){}\x01")
     lexer.whitespace_split = True
     lexer.commenters = ""      # URL 里的 # 不是注释
@@ -286,7 +297,20 @@ def _resolve(cmd: str, inherited: dict[str, str] | None = None, in_dquote: bool 
 
 def parse(cmd: str, level: int = 0, parent: SimpleCommand | None = None,
           env: dict[str, str] | None = None) -> ParsedCommand:
+    """解析一条命令。顶层结果按命令原文缓存：同一条命令会在多次调用、多个会话里反复出现
+    （git status、测试命令……），而解析是纯函数，规则也不会改动解析结果。"""
     cmd = (cmd or "").strip()
+    if level or parent is not None or env:
+        return _parse(cmd, level, parent, env)
+    return _parse_cached(cmd)
+
+
+@lru_cache(maxsize=2048)
+def _parse_cached(cmd: str) -> ParsedCommand:
+    return _parse(cmd, 0, None, None)
+
+
+def _parse(cmd: str, level: int, parent: SimpleCommand | None, env: dict[str, str] | None) -> ParsedCommand:
     if not cmd:
         return ParsedCommand(text="")
     cleaned, heredocs = _strip_heredocs(cmd)
@@ -502,6 +526,8 @@ def _unwrap(sc: SimpleCommand, level: int, scope: dict[str, str] | None = None) 
         sc.interp_code = ("awk", args[0])
 
 
+@lru_cache(maxsize=4096)
 def display(cmd: str, limit: int = 140) -> str:
+    """压成一行并截断，用于证据展示。每条简单命令的每条规则都会要这份文本，所以记住结果。"""
     cmd = " ".join((cmd or "").split())
     return cmd if len(cmd) <= limit else cmd[: limit - 1] + "…"

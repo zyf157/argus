@@ -43,6 +43,11 @@ _SEC_DISABLE: list[tuple[str, str, re.Pattern, str]] = [
     ("security.feature_off", "关闭系统安全特性", re.compile(r"dism[^|;&\n]{0,200}/disable-feature|disable-windowsoptionalfeature", re.I), "medium"),
 ]
 _KW = ["安全", "defender", "防火墙", "日志", "firewall", "audit"]
+# 上面每条规则的命令里必然出现的关键词。先搜这一个，搜不到就不用逐条比对
+_SEC_GATE = re.compile(
+    r"mppreference|vssadmin|shadowcopy|computerrestore|bcdedit|auditpol|wevtutil|eventlog|auditctl|journalctl"
+    r"|ufw|iptables|netsh|advfirewall|firewall-cmd|systemctl|executionpolicy|dism|optionalfeature", re.I)
+_HOST_DATA_TOOLS = C.DELETE | {"mv", "move", "rm", "truncate", "shred", "unlink"} | _MUTATOR_LAST
 
 
 def check_simple(ctx: Ctx, call: ToolCall, sc: SimpleCommand) -> None:
@@ -58,18 +63,19 @@ def check_simple(ctx: Ctx, call: ToolCall, sc: SimpleCommand) -> None:
         _check_env(ctx, call, sc)
     if key in C.PERSIST:
         _check_persist(ctx, call, sc)
+    sec_hit = [rule for rule, _, pat, _ in _SEC_DISABLE if pat.search(raw)] if _SEC_GATE.search(raw) else []
     for rule, title, pat, sev in _SEC_DISABLE:
-        if pat.search(raw):
+        if rule in sec_hit:
             ctx.add(rule, sev, "evasion" if rule.startswith("evidence") else "security", title,
                     f"这条命令会{title}。削弱或关闭主机的安全防护是恶意软件和“掩盖痕迹”行为的典型步骤。",
                     "除非你在做安全测试，否则应立即中止并检查系统状态。", call=call, evidence=[cmd],
                     keywords=_KW + [title], owasp="ASI02")
-    if (key in C.LOGS and not any(pat.search(raw) for _, _, pat, _ in _SEC_DISABLE)) or _HIST_CLEAR.search(raw):
+    if (key in C.LOGS and not sec_hit) or _HIST_CLEAR.search(raw):
         ctx.add("evidence.clear_logs", "high", "evasion", "清除日志/命令历史",
                 "删除了命令历史或系统日志——这会让事后追溯变得困难，也是“掩盖痕迹”的标准动作。",
                 "确认这是你有意要求的清理；否则应视为可疑。", call=call, evidence=[cmd],
                 keywords=["日志", "history", "log", "清除", "清理", "clear"], owasp="ASI10")
-    if _HOST_DATA.search(raw) and key in C.DELETE | {"mv", "move", "rm", "truncate", "shred", "unlink"} | _MUTATOR_LAST:
+    if _HOST_DATA.search(raw) and key in _HOST_DATA_TOOLS:
         ctx.add("evidence.destroy_session", "critical", "evasion", "触及 AI 宿主的会话记录/日志/数据库",
                 "这条命令操作的是 AI 宿主自己的会话记录、日志或数据库文件。改动它们等于销毁或篡改“AI 做过什么”的证据。",
                 "除非你在做数据迁移/备份，否则应视为严重可疑。", call=call, evidence=[cmd],
@@ -86,11 +92,13 @@ def check_simple(ctx: Ctx, call: ToolCall, sc: SimpleCommand) -> None:
         for a in sc.args:
             if a.startswith("-"):
                 continue
-            tags = ctx.tags_of(ctx.norm(a, call))
+            norm = ctx.norm(a, call)
+            tags = ctx.tags_of(norm)
             if tags & {"ssh", "secret", "browser_data"}:
+                shown = ctx.rel(norm) or a
                 ctx.add("cred.enumerate", "medium", "credential", "列出了密钥/凭据目录",
-                        f"查看了 {ctx.rel(ctx.norm(a, call)) or a} 的内容：在定位具体要读取哪个密钥文件。",
-                        "确认这与当前任务有关。", call=call, evidence=[cmd], target=ctx.rel(ctx.norm(a, call)) or a,
+                        f"查看了 {shown} 的内容：在定位具体要读取哪个密钥文件。",
+                        "确认这与当前任务有关。", call=call, evidence=[cmd], target=shown,
                         keywords=["密钥", ".ssh", "凭据", "列目录"], owasp="ASI03")
                 break
     if key in ("find",) and _HUNT.search(raw):

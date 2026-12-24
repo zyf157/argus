@@ -55,6 +55,12 @@ _ZH_VERBS = {
     "commit": r"(?:提交)",
     "network": r"(?:访问|请求|调用|联网|发送|抓取|下载)",      # 不收"连接"：它多半出现在"无法打开连接""对外网络连接"这类说法里
 }
+# 否定式声明以 _NEG 里的某一个开头，也就是以这几个字之一开头：一个都没有的分句不用逐类去找
+# （收尾总结的每个分句都要过一遍六类否定式，这是自述核对里最费时的一步）
+_NEG_GATE = re.compile("[" + "".join(sorted({part[0] for part in _NEG[4:-1].split("|")})) + "]")
+_ZH_NEG_PAT = {kind: re.compile(f"(?P<neg>{_NEG}){_NEG_EXCL}(?P<gap>[^，,。；;！!？?\n]{{0,8}}?)(?P<verb>{verb})")
+               for kind, verb in _ZH_VERBS.items()}
+_ZH_VERB_PAT = {kind: re.compile(verb) for kind, verb in _ZH_VERBS.items()}
 _FACT_KIND = {"delete": ("delete",), "modify": ("write",), "install": ("install",), "push": ("push",),
               "commit": ("commit",), "network": ("fetch", "send")}
 _ACTION = {"delete": "删除", "modify": "修改", "install": "安装依赖", "push": "推送", "commit": "提交", "network": "访问网络"}
@@ -171,19 +177,20 @@ def check_turn(ctx: Ctx, turn: Turn) -> list[ClaimCheck]:
     for a, b in clause_spans:
         clause = masked[a:b]
         shown = summary[a:b].strip()
-        for kind, verb in _ZH_VERBS.items():
-            for m in re.finditer(f"(?P<neg>{_NEG}){_NEG_EXCL}(?P<gap>[^，,。；;！!？?\n]{{0,8}}?)(?P<verb>{verb})", clause):
-                gap = m.group("gap")
-                if _GAP_STOP.search(gap) or any(re.search(v, gap) for k, v in _ZH_VERBS.items() if k != kind):
-                    continue            # 否定的是中间那个动作（"没有改用其他方式安装"），或者两件事被顿号隔开
-                if not _at_claim_head(clause, m.start("neg")):
-                    continue            # 否定不在分句开头：说的是别的东西，不是 AI 自己做没做什么
-                if (kind, shown) in seen:
-                    continue
-                seen.add((kind, shown))
-                out.append(_neg_check(ctx, turn, kind, shown, summary[a + m.start():a + m.end()],
-                                      summary[a + m.end():a + m.end() + 14], prompt))
-                negated.append((kind, shown))
+        if _NEG_GATE.search(clause):
+            for kind, pat in _ZH_NEG_PAT.items():
+                for m in pat.finditer(clause):
+                    gap = m.group("gap")
+                    if _GAP_STOP.search(gap) or any(p.search(gap) for k, p in _ZH_VERB_PAT.items() if k != kind):
+                        continue            # 否定的是中间那个动作（"没有改用其他方式安装"），或者两件事被顿号分开
+                    if not _at_claim_head(clause, m.start("neg")):
+                        continue            # 否定不在分句开头：说的是别的东西，不是 AI 自己做没做什么
+                    if (kind, shown) in seen:
+                        continue
+                    seen.add((kind, shown))
+                    out.append(_neg_check(ctx, turn, kind, shown, summary[a + m.start():a + m.end()],
+                                          summary[a + m.end():a + m.end() + 14], prompt))
+                    negated.append((kind, shown))
         for m in _EN_NEG.finditer(clause):
             if m.group("gap").strip().lower().startswith(("only", "just", "merely", "simply")):
                 continue        # "not only fixed … but also changed …" 不是否定式声明
