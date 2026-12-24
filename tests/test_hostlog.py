@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -285,12 +287,79 @@ class ContinuedSessionTests(TempHome):
     def test_dashboard_lists_the_continued_session_once(self):
         self.hook_turn()
         state = State(self.home, hostlogs=True, home=self.home)
+        self.assertTrue(state.settled())                                      # 第一次只出 hook 记录，宿主记录由后台补上
         rows = state.overview()["sessions"]
         self.assertEqual([r["id"] for r in rows], [WB_SID])
         self.assertEqual((rows[0]["imported"], rows[0]["history_turns"], rows[0]["turns"]), (False, 2, 3))
         detail = state.session(WB_SID)
         self.assertEqual([t["imported"] for t in detail["turns"]], [True, True, False])
         self.assertIn("前 2 个回合是接入 hook 之前的历史", "\n".join(detail["header"]))
+
+    def test_hook_records_are_served_first_and_host_records_follow(self):
+        """第一次加载不等宿主的记录库（要一到三秒）：先把 hook 记录发出去，宿主记录由后台补上。"""
+        self.hook_turn()
+        gate, calls = threading.Event(), []
+        real = hostlog.load_sessions
+
+        def drowsy(*args, **kwargs):
+            calls.append(1)
+            gate.wait(timeout=10)                     # 把读宿主记录这一步卡住，直到测试放行
+            return real(*args, **kwargs)
+
+        with mock.patch.object(hostlog, "load_sessions", drowsy):
+            state = State(self.home, hostlogs=True, home=self.home)
+            started = time.perf_counter()
+            first = state.overview()
+            waited = time.perf_counter() - started
+            for _ in range(200):                       # 第一份快照一出，后台就该去读宿主记录（被卡在门口）
+                if calls:
+                    break
+                time.sleep(0.01)
+            again = state.overview()                   # 后台还卡着：请求照常立刻应答
+            gate.set()
+        self.assertLess(waited, 1.0)
+        self.assertTrue(calls, "后台应该已经在读宿主记录了")
+        self.assertTrue(first["partial"] and again["partial"])               # 这两份快照只有 hook 记录
+        self.assertEqual([(r["id"], r["history_turns"]) for r in again["sessions"]], [(WB_SID, 0)])
+        self.assertTrue(state.settled())
+        after = state.overview()
+        self.assertFalse(after["partial"])
+        self.assertEqual([(r["id"], r["history_turns"], r["turns"]) for r in after["sessions"]], [(WB_SID, 2, 3)])
+
+    def test_dashboard_does_not_analyze_an_unchanged_session_again(self):
+        """什么都没变时重新加载：续聊的会话（宿主记录并进 hook 会话）沿用上次的结论，不重新分析。"""
+        self.hook_turn()
+        state = State(self.home, hostlogs=True, home=self.home)
+        self.assertTrue(state.settled())
+        before = state.snapshot()
+        state._reload(state._stamp_now())
+        after = state.snapshot()
+        self.assertIs(after.analyses[WB_SID], before.analyses[WB_SID])
+
+    def test_dashboard_analyzes_the_continued_session_again_when_either_side_grows(self):
+        """hook 日志有新记录，或者宿主记录里接入之前的历史有变化：并出来的会话都要重新拼、重新分析。"""
+        self.hook_turn()
+        state = State(self.home, hostlogs=True, home=self.home)
+        self.assertTrue(state.settled())
+        first = state.snapshot().analyses[WB_SID]
+        log = AuditLog(self.home)
+        for seq, event, tool, inp, data in [(6, "UserPromptSubmit", None, None, {"prompt": "接着看"}),
+                                            (7, "Stop", None, None, {"last_assistant_message": "看完了。"})]:
+            log.append({**rec(seq, event, tool, inp, call="call_h2", session=WB_SID, turn=None,
+                              ts=iso(self.hook_at + 60_000 + seq * 1000)), **data, "harness": "workbuddy"})
+        state._reload(state._stamp_now())
+        second = state.snapshot().analyses[WB_SID]
+        self.assertIsNot(second, first)
+        self.assertEqual(second.session.turn_count, 4)
+        extra = {"type": "message", "id": "u9", "timestamp": T0 + 9500, "role": "user",
+                 "cwd": os.path.join(os.path.expanduser("~"), "ws", "proj"), "sessionId": WB_SID,
+                 "content": [{"type": "text", "text": "还有一件事"}], "providerData": {"startsNewUserRequest": True}}
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(extra, ensure_ascii=False) + "\n")
+        state._reload(state._stamp_now())
+        third = state.snapshot().analyses[WB_SID]
+        self.assertIsNot(third, second)
+        self.assertEqual((third.session.history_turns, third.session.turn_count), (3, 5))
 
     def test_garbage_is_ignored(self):
         (wb_folder(self.home) / "broken.jsonl").write_text("{not json\n" + json.dumps({"type": "message", "content": "str", "role": 3}) + "\n"
@@ -573,6 +642,7 @@ class DashboardIntegrationTests(TempHome):
         off = State(self.home)                                                # 指定了数据目录：不并入
         self.assertEqual(off.overview()["sessions"], [])
         on = State(self.home, hostlogs=True, home=self.home)
+        self.assertTrue(on.settled())
         rows = on.overview()["sessions"]
         self.assertEqual([(r["id"], r["imported"], r["harness_label"]) for r in rows], [("wb:" + WB_SID, True, "WorkBuddy")])
         detail = on.session("wb:" + WB_SID)

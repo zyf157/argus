@@ -17,10 +17,12 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+from bisect import bisect_right
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from argus import __version__, analyze, changes as ledger, config, coverage, guard, hostlog, hosts, paths, report as rpt, titles
+from argus import __version__, analyze, changes as ledger, config, coverage, hostlog, hosts, paths, report as rpt, titles
 from argus import alerts as alert_mod
 from argus.classify import tool_action
 from argus.events import Event, build_sessions, from_records
@@ -38,14 +40,27 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'se
 COVERAGE_TTL = 30.0   # 扫宿主日志比较重，最多每 30 秒做一次
 RELOAD_PAUSE = 1.0    # 宿主连续写入时，两次重载之间歇一会儿：数据晚一两秒，仪表盘不至于一直占着一个核
 RELOAD_RETRY = 5.0    # 重载出错后，隔这么久再试
+HOST_STAMP_TTL = 1.0  # 宿主记录、会话名称这些文件的修改时间：一秒内不重复扫（一轮轮询里的几个请求共用一次）
+
+
+class _Snapshot:
+    """某一时刻的完整快照。reload 里整体换掉（一次赋值），请求线程拿到的永远是完整的一版。"""
+    __slots__ = ("version", "sessions", "analyses", "events", "seqs", "by_call", "broken", "integrity", "partial")
+
+    def __init__(self, version, sessions, analyses, events, seqs, by_call, broken, integrity, partial):
+        self.version, self.sessions, self.analyses, self.events = version, sessions, analyses, events
+        self.seqs, self.by_call, self.broken, self.integrity, self.partial = seqs, by_call, broken, integrity, partial
 
 
 class State:
-    """日志快照 + 分析缓存：日志没变就不重新读取；某个会话的事件数没变就复用上次的结论。
+    """日志快照 + 分析缓存：日志没变就不重新读取；某个会话的事件没变就沿用上次的结论。
 
     重载（重读日志和宿主的记录库、重新分析有变化的会话，要一秒到几秒）不在请求里做：
-    第一次加载没有快照只能等；之后发现日志变了就交给后台线程，请求一律用现有的快照应答，
-    新数据由页面的下一次轮询带回来。
+    第一次加载没有快照只能等——但只等 hook 日志那部分（不到一秒），宿主自己的本地会话记录随后由后台线程补上；
+    之后发现日志变了就交给后台线程，请求一律用现有的快照应答，新数据由页面的下一次轮询带回来。
+
+    会话的结论能不能沿用，看它的事件是不是上次那一批记录对象（见 _events_key）：日志和宿主记录的读取都会
+    把没变的部分原样留在手里，所以"对象还是同一个"就等于"内容一个字节都没变"。
     """
 
     def __init__(self, data_dir=None, hostlogs: bool | None = None, home=None):
@@ -57,10 +72,18 @@ class State:
         self.lock = threading.Lock()            # 只用于第一次加载（没有快照只能等）
         self._busy = threading.Lock()           # 后台重载线程"有人在干活"的标记
         self._retry_after = 0.0
+        self._born = time.time_ns()             # 本次启动的时间：放进总览的"版本"里，和上一次运行区分开
         self._stamp: tuple | None = None
-        self._cache: dict[str, tuple[int, Analysis]] = {}
-        self._rows: tuple | None = None         # 会话列表的行：(分析结果所在的对象, 行)
+        self._hosts_stamp: tuple | None = None
+        self._hosts_stamp_at = 0.0
+        self._cache: dict[str, tuple[tuple, Analysis]] = {}     # 会话 → (它的事件是哪些记录, 上次的结论)
+        self._rows: dict[str, tuple[Analysis, dict]] = {}       # 总览里的一行：分析对象没换就不重新算
+        self._detail: dict[str, tuple] = {}                     # 会话详情接口的结果
+        self._files: dict[str, tuple] = {}                      # 告警文件 / 配置文件：文件没变不重读
         self._coverage: tuple[float, dict] = (0.0, {})
+        self._snap: _Snapshot | None = None                     # 当前快照：reload 里一次换掉，请求线程只读它
+        # 下面几个是当前快照的入口，方便从外面看；接口一律通过 _snap 读
+        self.partial = False                                    # 这份快照只有 hook 记录，宿主记录还在后台读
         self.sessions: dict = {}
         self.analyses: dict[str, Analysis] = {}
         self.events: list[Event] = []
@@ -76,6 +99,14 @@ class State:
                 continue
             rows.append((path.name, st.st_size, st.st_mtime_ns))
         return tuple(rows)
+
+    @staticmethod
+    def _file_stamp(path: Path) -> tuple:
+        try:
+            st = path.stat()
+            return (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return ()
 
     def _host_stamp(self) -> tuple:
         """宿主本地会话记录文件的 (路径, 大小, 修改时间)：其中任何一个变了才重新导入。"""
@@ -95,21 +126,24 @@ class State:
     def refresh(self) -> None:
         """日志变了就重新读取。宿主本地会话记录（非独立采集）也在这里并入。
 
-        第一次加载没有快照，只能等它读完；之后发现日志变了就交给后台线程，这里立即返回——
-        点会话、看总览的请求不会再卡在"重读宿主记录库"的那几秒上。
+        第一次加载没有快照，只能等它读完——只等 hook 日志那部分；之后发现日志变了就交给后台线程，
+        这里立即返回——点会话、看总览的请求不会再卡在"重读宿主记录库"的那几秒上。
         """
         stamp = self._stamp_now()
-        if stamp == self._stamp and self.integrity is not None:
-            return
-        if self.integrity is not None:
+        if self._snap is None:
+            with self.lock:
+                if self._snap is None:
+                    self._reload(stamp, with_hosts=not self.hostlogs)     # 宿主记录随后的后台重载再并进来
+        if stamp != self._stamp:                # 第一份快照只有 hook 记录时戳是空的：不等下一次轮询，马上把宿主记录补上
             self._wake()
-            return
-        with self.lock:
-            if self.integrity is None:
-                self._reload(stamp)
 
     def _stamp_now(self) -> tuple:
-        return (self._stamp_of(self.data_dir / "log"), self._host_stamp() if self.hostlogs else (), self._title_stamp())
+        # hook 日志一两个文件，每次都看（新事件要尽快出现）；宿主那几十个文件一秒内不重复扫
+        now = time.monotonic()
+        if self._hosts_stamp is None or now - self._hosts_stamp_at >= HOST_STAMP_TTL:
+            self._hosts_stamp = (self._host_stamp() if self.hostlogs else (), self._title_stamp())
+            self._hosts_stamp_at = now
+        return (self._stamp_of(self.data_dir / "log"),) + self._hosts_stamp
 
     def _wake(self) -> None:
         """叫醒后台重载。同一时间只跑一个；刚失败过的等一会儿再试（不然每次轮询都撞同一个错）。"""
@@ -125,7 +159,7 @@ class State:
         try:
             while True:
                 stamp = self._stamp_now()
-                if stamp == self._stamp and self.integrity is not None:
+                if self._snap is not None and stamp == self._stamp:
                     return
                 self._reload(stamp)
                 time.sleep(RELOAD_PAUSE)        # 宿主还在写：歇一下再读，把连续的写入攒成一次
@@ -135,12 +169,15 @@ class State:
         finally:
             self._busy.release()
 
-    def _reload(self, stamp: tuple) -> None:
+    def _reload(self, stamp: tuple, with_hosts: bool = True) -> None:
+        """重读日志、重新分析有变化的会话，然后发布新快照。with_hosts=False 时先不并宿主记录（第一次加载用：
+        先把 hook 记录发出去，宿主记录由后台重载补上）。"""
         # 日志对象一直用同一个：它记得每个文件读到哪里，没变的部分不重新解析、不重新算哈希
         records = self.log.read_all()
         events = from_records(records)
         sessions = build_sessions(events)
-        if self.hostlogs:
+        hosts_in = self.hostlogs and with_hosts
+        if hosts_in:
             try:
                 # 老会话续聊：接入 hook 之前的历史（只在宿主记录里）并进同一个会话；接入之后以 hook 为准
                 sessions = hostlog.attach_history(sessions, hostlog.load_sessions(self.home))
@@ -148,58 +185,130 @@ class State:
                 pass
         titles.apply(sessions, self.home)
         analyses: dict[str, Analysis] = {}
-        cache: dict[str, tuple[int, Analysis]] = {}
+        cache: dict[str, tuple[tuple, Analysis]] = {}
+        by_call: dict[tuple[str, str], list] = {}
+        broken: set[str] = set()
         for sid, session in sessions.items():
-            hit = self._cache.get(sid)
-            if hit is not None and hit[0] == len(session.events):
-                hit[1].session = session              # 事件没变，结论照用；会话对象是新建的（名称可能变了），指到新的上面
-                analyses[sid] = hit[1]
-            else:
+            key = _events_key(session)
+            analysis = self._reused(sid, key, session)
+            if analysis is None:
                 try:
-                    analyses[sid] = analyze_session(session)
+                    analysis = analyze_session(session)
                 except Exception as exc:  # 单个会话出错不影响其它会话
-                    analyses[sid] = Analysis(session, [], [], {"error": repr(exc)[:300]})
-            cache[sid] = (len(session.events), analyses[sid])
-        self._stamp, self._cache = stamp, cache
-        self.sessions, self.analyses, self.events = sessions, analyses, events
-        self.integrity = self.log.verify(records)
+                    analysis = Analysis(session, [], [], {"error": repr(exc)[:300]})
+                    broken.add(sid)
+            cache[sid] = (key, analysis)
+            analyses[sid] = analysis
+            for f in analysis.findings:                 # 实时事件列表要用：每次调用最重的几条发现
+                if f.call_id is not None and f.weight >= 4:
+                    by_call.setdefault((analysis.session.sid, f.call_id), []).append(f)
+        snap = _Snapshot(version=self._snap.version + 1 if self._snap else 1,
+                         sessions={sid: a.session for sid, a in analyses.items()}, analyses=analyses, events=events,
+                         seqs=[e.seq for e in events], by_call=by_call, broken=broken, integrity=self.log.verify(records),
+                         partial=self.hostlogs and not hosts_in)
+        self._cache = cache
+        self._snap = snap                               # 一次换掉整份快照：请求线程要么看到旧的，要么看到新的
+        # 下面几个是同一份快照的入口，方便从外面看；接口一律通过 _snap 读
+        self.sessions, self.analyses, self.events = snap.sessions, snap.analyses, snap.events
+        self.integrity, self.partial = snap.integrity, snap.partial
+        self._stamp = stamp if not snap.partial else None   # 戳故意留空：下一轮询会发现"变了"，叫醒后台把宿主记录补上
 
-    def overview(self) -> dict:
-        self.refresh()
-        if self._rows is None or self._rows[0] is not self.analyses:      # 快照没变就不重新算每一行
-            rows = []
-            for sid, a in self.analyses.items():
+    def _reused(self, sid: str, key: tuple, session) -> Analysis | None:
+        """这个会话的事件还是上次分析时那一批记录（key 见 _events_key）：沿用上次的结论。
+        名称变了就只换名称，不重新分析。返回的都是新对象或上次的对象，不会去改正在被请求读取的那一份。"""
+        hit = self._cache.get(sid)
+        if hit is None or hit[0] != key:
+            return None
+        old = hit[1].session
+        if (old.title, old.title_source) == (session.title, session.title_source):
+            return hit[1]
+        return replace(hit[1], session=replace(old, title=session.title, title_source=session.title_source))
+
+    def _rows_for(self, snap: "_Snapshot") -> list[dict]:
+        rows_cache = self._rows
+        rows = []
+        for sid, a in snap.analyses.items():
+            hit = rows_cache.get(sid)
+            if hit is None or hit[0] is not a:                # 这个会话的结论没换：上次算的那一行照用
                 row = analyze.session_summary(sid, a)
                 row["top"] = [f.title for f in sorted(a.findings, key=lambda f: -f.weight)[:3] if f.weight >= 10]
-                rows.append(row)
-            rows.sort(key=lambda r: (r["end"], r["start"]), reverse=True)   # 最近有活动的排前面：老会话续聊后不会因为"开始得早"被排到很下面
-            self._rows = (self.analyses, rows)
+                hit = rows_cache[sid] = (a, row)
+            rows.append(hit[1])
+        rows.sort(key=lambda r: (r["end"], r["start"]), reverse=True)   # 最近有活动的排前面：老会话续聊后不会因为"开始得早"被排到很下面
+        if len(rows_cache) > 2 * len(snap.analyses) + 20:     # 会话被删掉之后，它们的行不用一直留着
+            self._rows = {sid: r for sid, r in rows_cache.items() if sid in snap.analyses}
+        return rows
+
+    def _read_file(self, name: str, load) -> object:
+        """告警文件 / 配置文件：大小和修改时间没变就不重读、不重新解析。"""
+        path = self.data_dir / name
+        stamp = self._file_stamp(path)
+        hit = self._files.get(name)
+        if hit is None or hit[0] != stamp:
+            hit = (stamp, load(path))
+            self._files[name] = hit
+        return hit[1]
+
+    def _alerts(self, limit: int) -> list:
+        return self._read_file("alerts.jsonl", lambda p: alert_mod.load_alerts(limit, self.data_dir))
+
+    def snapshot(self) -> "_Snapshot":
+        self.refresh()
+        return self._snap
+
+    def settled(self, timeout: float = 10.0) -> bool:
+        """等宿主记录并入（第一次加载是先出 hook 记录、宿主记录随后由后台补上）。返回最后有没有等到。"""
+        deadline = time.monotonic() + timeout
+        while True:
+            snap = self.snapshot()
+            if snap is not None and not snap.partial:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+
+    def etag_of(self, snap: "_Snapshot") -> str:
+        """总览的"版本"：日志、宿主记录、告警、配置，任何一个变了它就变。页面带着它来问，没变就不必再传一遍。
+        带上本次启动的时间：仪表盘重启后版本号从头数，不能和页面手里上一次运行留下的版本对上（会错回"没变"）。"""
+        return '"%x-%d-%s-%s"' % (self._born, snap.version, self._file_stamp(self.data_dir / "alerts.jsonl"),
+                                 self._file_stamp(self.data_dir / "config.json"))
+
+    def overview(self, snap: "_Snapshot | None" = None) -> dict:
+        snap = snap or self.snapshot()
         return {
             "app": "argus", "version": __version__, "data_dir": str(self.data_dir), "generated_at": now_iso(),
-            "head_seq": max((e.seq for e in self.events), default=0),
-            "integrity": self.integrity.as_dict() if self.integrity else {},
-            "sessions": self._rows[1], "alerts": alert_mod.load_alerts(50, self.data_dir), "config": config.load(),
+            "head_seq": snap.seqs[-1] if snap.seqs else 0,
+            "integrity": snap.integrity.as_dict() if snap.integrity else {},
+            "sessions": self._rows_for(snap), "alerts": self._alerts(50),
+            "config": self._read_file("config.json", lambda p: config.load()),
+            "partial": snap.partial,
         }
 
     def session(self, sid: str) -> dict | None:
-        self.refresh()
-        a = self.analyses.get(sid)
+        snap = self.snapshot()
+        a = snap.analyses.get(sid)
         if a is None:
             return None
         undo = ledger.undo_hints(a)      # 先算撤回线索：它会顺手给每个改动标上“git 里有没有底稿”，下面导出时要用
+        alerts = self._alerts(300)
+        hit = self._detail.get(sid)
+        if hit is not None and hit[0] is a and hit[1] is undo and hit[2] is alerts:
+            return hit[3]                 # 结论、撤回线索、告警都没变：上次拼好的那份照用
         data = a.as_dict()
         data["header"] = rpt.header(a)
         data["timeline"] = rpt.timeline_rows(a)
         data["turns"] = rpt.turn_rows(a)
         data["undo"] = undo
         data["change_summary"] = ledger.summary(a.changes)
-        data["alerts"] = [x for x in alert_mod.load_alerts(300, self.data_dir) if x.get("session") == sid]
+        data["alerts"] = [x for x in alerts if x.get("session") == sid]
+        self._detail = {k: v for k, v in self._detail.items() if k in snap.analyses} | {sid: (a, undo, alerts, data)}
         return data
 
     def events_after(self, after: int, limit: int = 300) -> dict:
-        self.refresh()
-        out = [_event_row(e) for e in self.events if e.seq > after][:limit]
-        return {"head_seq": max((e.seq for e in self.events), default=0), "events": out}
+        snap = self.snapshot()
+        start = bisect_right(snap.seqs, after)           # 事件按序号排好：直接定位，不用把前面的都过一遍
+        return {"head_seq": snap.seqs[-1] if snap.seqs else 0,
+                "events": [_event_row(e, snap.by_call, e.session in snap.broken) for e in snap.events[start:start + limit]]}
 
     def coverage(self) -> dict:
         if time.time() - self._coverage[0] > COVERAGE_TTL:
@@ -210,13 +319,25 @@ class State:
         return self._coverage[1]
 
 
-def _event_row(e: Event) -> dict:
+def _events_key(session) -> tuple:
+    """会话的事件是哪些记录对象。日志和宿主记录的读取都会把没变的部分原样留在手里（见 store._FileState、
+    hostlog._cached），所以记录对象相同 = 内容一个字节都没变；只看事件个数是不够的（宿主记录重新转换后个数可能不变）。"""
+    events = session.events
+    return (len(events),) + tuple(id(e.record) for e in events)
+
+
+def _event_row(e: Event, by_call: dict, fallback: bool) -> dict:
     kind, target = tool_action(e.tool, e.tool_input) if e.tool else ("", "")
     row = {"seq": e.seq, "time": e.local_time, "kind": e.kind, "session": e.session,
            "short": analyze.short_id(e.session), "tool": e.tool, "target": target or "",
            "mode": e.mode, "severity": None, "titles": [], "harness": e.harness, "harness_label": hosts.label(e.harness)}
     if e.kind == "tool.pre":
-        hits = sorted((f for f in guard.quick_findings(e.record) if f.weight >= 4), key=lambda f: -f.weight)
+        if fallback:                                   # 这个会话分析出错：退回到只看这一条记录的即时判定
+            from argus import guard
+
+            hits = sorted((f for f in guard.quick_findings(e.record) if f.weight >= 4), key=lambda f: -f.weight)
+        else:                                          # 严重度取自这个会话的分析结果，和会话页里看到的一致
+            hits = sorted((f for f in by_call.get((e.session, e.tool_call), ()) if f.weight >= 4), key=lambda f: -f.weight)
         row["severity"] = hits[0].severity if hits else None
         row["titles"] = [f.title for f in hits[:2]]
     elif e.kind == "permission.request":
@@ -231,6 +352,8 @@ def _event_row(e: Event) -> dict:
 def make_handler(state: State):
     class Handler(BaseHTTPRequestHandler):
         server_version = "Argus"
+        protocol_version = "HTTP/1.1"      # 保持连接：页面每两秒轮询一次，不必每次都重新握手
+        timeout = 30                       # 连接闲置半分钟就由服务端收掉：切到后台的标签页、关掉的页面不留着线程
 
         def log_message(self, fmt, *args):  # 不往终端刷访问日志
             pass
@@ -238,7 +361,7 @@ def make_handler(state: State):
         def handle(self) -> None:
             try:
                 super().handle()
-            except (ConnectionError, BrokenPipeError):
+            except (ConnectionError, TimeoutError):
                 pass                # 页面在响应完成前关掉了连接（切换会话、关标签页）：不是服务端的错，不必打印堆栈
 
         def _send(self, status: int, body: bytes, ctype: str, extra: dict | None = None) -> None:
@@ -255,9 +378,9 @@ def make_handler(state: State):
             if self.command != "HEAD":
                 self.wfile.write(body)
 
-        def _json(self, obj, status: int = 200) -> None:
-            self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
-                       "application/json; charset=utf-8")
+        def _json(self, obj, status: int = 200, etag: str | None = None) -> None:
+            self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
+                       {"ETag": etag} if etag else None)
 
         def _host_ok(self) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
@@ -278,7 +401,12 @@ def make_handler(state: State):
                 if path in STATIC:
                     return self._static(*STATIC[path])
                 if path == "/api/overview":
-                    return self._json(state.overview())
+                    # 页面把它上次拿到的"版本"带回来；还是这个版本就只回一句"没变"，不用把几十 KB 再传一遍
+                    snap = state.snapshot()
+                    etag = state.etag_of(snap)
+                    if (self.headers.get("If-None-Match") or "").strip() == etag:
+                        return self._send(304, b"", "application/json; charset=utf-8", {"ETag": etag})
+                    return self._json(state.overview(snap), etag=etag)
                 if path == "/api/session":
                     data = state.session(single("id", ""))
                     return self._json(data) if data else self._json({"error": "没有这个会话"}, 404)
@@ -301,8 +429,7 @@ def make_handler(state: State):
             self._send(200, body, ctype)
 
         def _export(self, sid: str, fmt: str) -> None:
-            state.refresh()
-            a = state.analyses.get(sid)
+            a = state.snapshot().analyses.get(sid)
             if a is None:
                 return self._json({"error": "没有这个会话"}, 404)
             if fmt == "json":

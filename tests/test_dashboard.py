@@ -40,9 +40,9 @@ class DashboardApiTests(TempHome):
         self.thread.join(timeout=5)
         super().tearDown()
 
-    def get(self, path: str, host: str | None = None) -> tuple[int, bytes, dict]:
+    def get(self, path: str, host: str | None = None, headers: dict | None = None) -> tuple[int, bytes, dict]:
         url = f"http://127.0.0.1:{self.port}{path}"
-        req = urllib.request.Request(url, headers={"Host": host} if host else {})
+        req = urllib.request.Request(url, headers=dict({"Host": host} if host else {}, **(headers or {})))
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return resp.status, resp.read(), dict(resp.headers)
@@ -177,6 +177,72 @@ class DashboardApiTests(TempHome):
         status, body, _ = self.get("/api/coverage")
         self.assertEqual(status, 200)
         self.assertIn("sessions", json.loads(body))
+
+    # ---- 没变就不重算、不重传 ----
+    def test_overview_is_not_resent_when_nothing_changed(self):
+        """页面把上次拿到的版本（ETag）带回来：什么都没变时只回 304，不再把几十 KB 重传一遍。"""
+        _, _, headers = self.get("/api/overview")
+        etag = headers["ETag"]
+        status, body, again = self.get("/api/overview", headers={"If-None-Match": etag})
+        self.assertEqual((status, body), (304, b""))
+        self.assertEqual(again["ETag"], etag)
+        status, body, _ = self.get("/api/overview", headers={"If-None-Match": '"something-else"'})
+        self.assertEqual(status, 200)                                        # 版本对不上（比如页面第一次打开）：照常给数据
+        AuditLog(self.home).append(rec(900, "UserPromptSubmit", prompt="有新记录了", session="sess_new"))
+        deadline = time.time() + 8
+        while time.time() < deadline:                                        # 后台重载完成后，版本就变了
+            status, body, headers = self.get("/api/overview", headers={"If-None-Match": etag})
+            if status == 200:
+                break
+            time.sleep(0.05)
+        self.assertEqual(status, 200)
+        self.assertIn("sess_new", [s["id"] for s in json.loads(body)["sessions"]])
+        self.assertNotEqual(headers["ETag"], etag)
+
+    def test_a_restarted_dashboard_gets_a_new_version_tag(self):
+        """仪表盘重启后版本号从头数：不能和页面手里上一次运行留下的版本对上，否则会错回"没变"。"""
+        _, _, headers = self.get("/api/overview")
+        reopened = dashboard.State(self.home)
+        self.assertNotEqual(reopened.etag_of(reopened.snapshot()), headers["ETag"])
+
+    def test_only_sessions_whose_events_changed_are_analyzed_again(self):
+        from argus import dashboard
+        real = dashboard.analyze_session
+        state = dashboard.State(self.home)
+        main = next(s["id"] for s in state.overview()["sessions"] if not s["is_subagent"])
+        analyzed = []
+        with mock.patch.object(dashboard, "analyze_session", side_effect=lambda s: analyzed.append(s.sid) or real(s)):
+            state.overview()
+            self.assertEqual(analyzed, [])                                   # 日志没变：一个都不重新分析
+            AuditLog(self.home).append(rec(900, "UserPromptSubmit", prompt="新会话", session="sess_fresh"))
+            AuditLog(self.home).append(rec(901, "UserPromptSubmit", prompt="续聊", session=main))      # 主会话多了事件；子代理会话没变
+            deadline = time.time() + 8
+            while time.time() < deadline and "sess_fresh" not in analyzed:  # 后台重载完成后新会话才出现
+                rows = {r["id"] for r in state.overview()["sessions"]}
+                time.sleep(0.02)
+        self.assertEqual(sorted(analyzed), sorted(["sess_fresh", main]))
+
+    def test_a_session_whose_records_changed_is_analyzed_again(self):
+        """认不认得出"事件没变"，看的是那批记录对象（见 dashboard._events_key），不是事件个数：
+        宿主把记录重新转换后个数可能不变、内容变了，这时必须重新分析。"""
+        from argus import dashboard
+        state = dashboard.State(self.home)
+        main = next(s["id"] for s in state.overview()["sessions"] if not s["is_subagent"])
+        first = state.session(main)
+        self.assertIs(state.session(main), first)                            # 什么都没变：详情也是上次拼好的那一份
+        real = dashboard._events_key
+        with mock.patch.object(dashboard, "_events_key", side_effect=lambda s: (len(s.events), "另一批记录") if s.sid == main else real(s)):
+            state._reload(state._stamp_now())
+        self.assertIsNot(state.session(main), first)                         # 事件还是那么多，但换了一批记录：重新分析
+        self.assertEqual(len(state.session(main)["findings"]), len(first["findings"]))   # 内容确实没变的话，结论一样
+
+    def test_events_are_located_by_sequence_number(self):
+        _, body, _ = self.get("/api/overview")
+        head = json.loads(body)["head_seq"]
+        events = json.loads(self.get(f"/api/events?after={head - 3}&limit=2")[1])["events"]
+        self.assertEqual([e["seq"] for e in events], [head - 2, head - 1])
+        self.assertEqual(json.loads(self.get(f"/api/events?after={head}")[1])["events"], [])
+        self.assertEqual(json.loads(self.get("/api/events?after=0&limit=3")[1])["head_seq"], head)
 
 
     # ---- 安全边界 ----

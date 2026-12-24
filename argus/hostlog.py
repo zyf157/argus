@@ -621,13 +621,25 @@ def load_sessions(home: Path | None = None, hooked: set[str] | None = None) -> d
     return build_sessions(from_records(records))
 
 
+_MERGED: dict[str, tuple] = {}      # 导入会话 id → (接入 hook 的时间, 上次的那批宿主记录, 上次的那批 hook 记录, 上次并好的会话)
+
+
+def _same_records(a: list, b: list) -> bool:
+    return len(a) == len(b) and all(x is y for x, y in zip(a, b))
+
+
 def attach_history(hooked: dict[str, Session], imported: dict[str, Session]) -> dict[str, Session]:
     """把宿主记录里的会话并进 hook 记录的会话表。
 
     同一个会话已经有 hook 记录时：接入 hook 之后的部分以 hook 为准（宿主记录里同一时段的内容不重复导入）；
     接入之前的历史只存在于宿主记录里——并进同一个会话，这些回合标明是宿主记录（非独立采集）。
     以前是"有 hook 记录就整个不导入"：老会话一续聊，它接入之前的历史就从列表里消失了。
+
+    并好的会话留着下次用：两边的记录还是同一批对象（宿主记录没重新解析、hook 日志没变）就原样拿出来，
+    不重新拼、也不让仪表盘重新分析（它靠"记录对象还是同一个"认出会话没变，见 dashboard._events_key）。
     """
+    for gone in [sid for sid in _MERGED if sid not in imported]:
+        _MERGED.pop(gone)
     out = dict(hooked)
     for sid, session in imported.items():
         native = titles.native_id(sid)
@@ -636,14 +648,20 @@ def attach_history(hooked: dict[str, Session], imported: dict[str, Session]) -> 
             out[sid] = session
             continue
         since = min(ev.ts for ev in own.events)
-        history = [dict(ev.record, session=native) for ev in session.events if ev.ts < since]
+        history = [ev.record for ev in session.events if ev.ts < since]
+        own_records = [ev.record for ev in own.events]
+        hit = _MERGED.get(sid)
+        if hit is not None and hit[0] == since and _same_records(hit[1], history) and _same_records(hit[2], own_records):
+            out[native] = hit[3]
+            continue
         if not history:
             continue
-        merged = build_sessions(from_records(history + [ev.record for ev in own.events]))[native]
-        # 导入记录的序号排在 10 亿以后（不和真实日志混在一起）：并进来之后要按时间排，否则接入前的历史会排到最后
+        # 接入前的历史换成 hook 会话的 id；导入记录的序号排在 10 亿以后（不和真实日志混在一起），并进来之后要按时间排，否则排到最后
+        merged = build_sessions(from_records([dict(r, session=native) for r in history] + own_records))[native]
         merged.calls.sort(key=lambda c: (c.ts, c.first_seq))
         for index, call in enumerate(merged.calls):
             call.order = index
+        _MERGED[sid] = (since, history, own_records, merged)
         out[native] = merged
     return out
 

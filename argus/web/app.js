@@ -16,11 +16,13 @@
     "tool.post": "返回", "tool.fail": "失败", "turn.end": "回合结束", other: "其他" };
   const TABS = [["goals", "目标对照"], ["claims", "自述核对"], ["findings", "风险发现"], ["changes", "改动清单"],
     ["timeline", "时间线"], ["turns", "回合"], ["live", "实时事件"], ["coverage", "覆盖对账"]];
-  const POLL_MS = 2000;
+  const POLL_MS = 2000;         // 有动静时每 2 秒问一次
+  const IDLE_POLL_MS = 5000;    // 连着几次都没变化：放宽到 5 秒（新数据最多晚几秒出现，机器上少跑一堆请求）
+  const IDLE_AFTER = 3;
 
-  // tabAuto：你还没有亲手选过标签页——这时每个会话打开时落在最该看的那一页（有能核对的要求就看目标对照，否则看自述核对）
+  // tabAuto：你还没有亲手选过标签页——这时每个会话打开时落在最该看的一页（有能核对的要求就看目标对照，否则看自述核对）
   const state = { overview: null, sigs: null, sid: null, session: null, sessionSig: null, tab: "goals", tabAuto: true,
-    lastSeq: null, live: true, events: [], gen: 0, ticking: false,
+    lastSeq: null, live: true, events: [], gen: 0, ticking: false, idle: 0, checkedAt: 0,
     open: {}, q: "", filter: { min: 4, q: "", onlyRisk: true, turn: null, call: null } };
 
   // ---------- 小工具 ----------
@@ -77,6 +79,18 @@
       const body = await res.json().catch(function () { return {}; });
       throw new Error(body.error || "HTTP " + res.status);
     }
+    return res.json();
+  }
+  // 轮询总览用：把上次拿到的"版本"（响应头 ETag）带回去，没变时服务端只回 304，不再重传数据。没变返回 null
+  let overviewTag = null;
+  async function fetchOverview() {
+    const res = await fetch("/api/overview", { cache: "no-store", headers: overviewTag ? { "If-None-Match": overviewTag } : {} });
+    if (res.status === 304) return null;
+    if (!res.ok) {
+      const body = await res.json().catch(function () { return {}; });
+      throw new Error(body.error || "HTTP " + res.status);
+    }
+    overviewTag = res.headers.get("ETag");
     return res.json();
   }
 
@@ -265,25 +279,32 @@
   function schedule() {
     if (document.hidden) return;
     const gen = state.gen;                 // tick() 一开始就把 gen 加一：之前排下的定时器醒来时编号对不上，就不再触发
-    window.setTimeout(function () { if (state.gen === gen) tick(); }, POLL_MS);   // 所以任何时刻都只有一条轮询链
+    window.setTimeout(function () { if (state.gen === gen) tick(); },
+      state.idle >= IDLE_AFTER ? IDLE_POLL_MS : POLL_MS);   // 所以任何时刻都只有一条轮询链
   }
   async function tick() {
     state.gen += 1;
     if (state.ticking || document.hidden) return;       // 后台标签页不轮询：切回来时再刷新
     state.ticking = true;
     try {
-      const ov = await getJSON("/api/overview");
-      const prev = state.overview;
-      state.overview = ov;
-      const sigs = ov.sessions.map(sig);
-      renderStatus(ov);
-      const prevSigs = state.sigs;
-      state.sigs = sigs;
-      if (!prev || prev.head_seq !== ov.head_seq || !prevSigs || prevSigs.length !== sigs.length
-        || sigs.some(function (s, i) { return s !== prevSigs[i]; })) renderSidebar();
-      const index = ov.sessions.findIndex(function (r) { return r.id === state.sid; });
-      if (index < 0) select(pick(ov.sessions));               // 第一次加载，或者当前会话已经不在列表里
-      else if (!state.session || sigs[index] !== state.sessionSig) loadSession();   // 只有当前会话自己变了才重新拉详情
+      const ov = await fetchOverview();
+      state.checkedAt = Date.now();                      // 刚刚和 Argus 对过话：界面上"更新于 N 秒前"从这里算
+      if (ov) {                                          // null = 自上次以来什么都没变
+        state.idle = 0;
+        const prev = state.overview;
+        state.overview = ov;
+        const sigs = ov.sessions.map(sig);
+        renderStatus(ov);
+        const prevSigs = state.sigs;
+        state.sigs = sigs;
+        if (!prev || prev.head_seq !== ov.head_seq || !prevSigs || prevSigs.length !== sigs.length
+          || sigs.some(function (s, i) { return s !== prevSigs[i]; })) renderSidebar();
+        const index = ov.sessions.findIndex(function (r) { return r.id === state.sid; });
+        if (index < 0) select(pick(ov.sessions));               // 第一次加载，或者当前会话已经不在列表里
+        else if (!state.session || sigs[index] !== state.sessionSig) loadSession();   // 只有当前会话自己变了才重新拉详情
+      } else {
+        state.idle += 1;
+      }
       if (state.live && state.tab === "live") await pollEvents();
     } catch (err) {
       renderStatusError(err);
