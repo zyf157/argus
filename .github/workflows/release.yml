@@ -3,7 +3,8 @@ name: package
 # 每次打 tag（v*）或手动触发时，在各个平台上各构建一份，产物作为 artifact 附在这次运行上。
 # macOS 的包只能在 macOS 上构建（PyInstaller 不能跨平台），所以 Windows 以外的产物要靠这里的 CI。
 # 用法：仓库的 Actions 页面 → package → Run workflow（或推一个 v0.4.1 这样的 tag）；Fork 之后同样生效。
-# 这份配置还没有完整跑过：先在本地跑通 bash packaging/build.sh，再依赖这里的产物。
+# 这份配置已经在 Windows 和 macOS（Apple 芯片）的 runner 上各完整跑通过（测试、构建、冒烟测试、上传产物）。
+# macOS 的产物还没有在真实的 Mac 上用过。
 # 英特尔芯片的 Mac 不在这里构建：GitHub 免费提供的最后一个 Intel 镜像（macos-13）已于 2025-12-04 下线，
 # 需要在 Intel Mac 上本地构建，或者在账号有付费 larger runner 时自行加一项 Intel 的 runner。
 

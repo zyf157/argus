@@ -236,7 +236,8 @@ python packaging/portable_check.py dist/argus-0.4.1-windows-x64.zip   # 可移�
 
 **PyInstaller 不能跨平台打包**：Windows 的包必须在 Windows 上构建，macOS 的包必须在 macOS 上构建。
 `.github/workflows/release.yml` 是一份 GitHub Actions 配置：推一个 `v*` 标签，或在仓库的 Actions 页面手动触发，会在 Windows 和
-macOS（Apple 芯片）上各跑一遍测试、构建一份并做冒烟测试，产物附在那次运行上（Fork 之后同样可用）——**这份配置还没有完整跑过**。
+macOS（Apple 芯片）上各跑一遍测试、构建一份并做冒烟测试，产物附在那次运行上（Fork 之后同样可用）。
+这份配置已经在两个平台上各完整跑通过一次；**macOS 的产物还没有在真实的 Mac 上用过**。
 英特尔芯片的 Mac 需要在那台 Mac 上本地构建（GitHub 免费的 Intel 镜像已下线）。
 
 ### 在另一台电脑上使用
@@ -312,7 +313,8 @@ macOS 或 Linux：拷整个项目目录，装 Python 3.10+ 后运行 `./argus.sh
 python -X utf8 -m unittest discover -s tests
 ```
 
-288 个测试：日志哈希链与崩溃恢复（含日志写不进去时 hook 不崩）、脱敏（含误报样本与中文口令）、shell 解析、路径分类、
+291 个测试：日志哈希链与崩溃恢复（含日志写不进去时 hook 不崩）、脱敏（含误报样本与中文口令）、shell 解析、路径分类（含 macOS 的
+用户临时目录、`/private/` 写法、显示路径的分隔符）、
 事件归组（没有回合号的 hook 记录按用户指令划分回合、调用归到所在回合）、
 规则（表驱动，含"必须不报"；含脚本里读环境变量的三档划分）、
 声明核对（含"已生成 X"的产物声明：看日志也看磁盘）、
