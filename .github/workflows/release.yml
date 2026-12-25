@@ -1,6 +1,7 @@
 name: package
 
 # 每次打 tag（v*）或手动触发时，在各个平台上各构建一个发布包：测试 → 构建 → 收集许可文本 → 冒烟测试 → 压包。
+#   测试没过时，把失败的用例名和最后一行异常写成批注：看日志要登录，批注不用登录就能看到。
 #   手动触发：发布包作为 artifact 附在这次运行上，不发布。
 #   推 v* 标签：另外起一个 release 任务，把两个平台的包和 SHA256SUMS.txt 发到 Releases。
 # macOS 的包只能在 macOS 上构建（PyInstaller 不能跨平台），所以 Windows 以外的产物要靠这里的 CI。
@@ -44,7 +45,33 @@ jobs:
             exit 1
           fi
       - name: Test
-        run: python -m unittest discover -s tests
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests 2>&1 | tee test-output.txt
+      - name: Failing tests as annotations (reading the log itself needs a sign-in)
+        if: failure()
+        shell: bash
+        run: |
+          python - <<'PYEOF'
+          import pathlib, re
+          text = pathlib.Path("test-output.txt").read_text(encoding="utf-8", errors="replace")
+          shown = 0
+          for block in re.split(r"^={70}\n", text, flags=re.M):
+              head = re.match(r"(FAIL|ERROR): (.+)", block)
+              if not head:
+                  continue
+              parts = re.split(r"^-{70}\n", block, flags=re.M)     # 标题 / 调用栈 / 末尾的汇总
+              lines = [l.strip() for l in (parts[1] if len(parts) > 1 else "").splitlines() if l.strip()]
+              why = lines[-1][:200] if lines else ""
+              message = f"{head.group(1)}: {head.group(2)[:160]}" + (f" | {why}" if why else "")
+              print("::error title=测试没过::" + message.replace("%", "%25").replace("::", "%3A%3A"))
+              shown += 1
+              if shown >= 30:
+                  break
+          if not shown:
+              print("::error title=测试没过::测试这一步失败了，但输出里没有 FAIL / ERROR 段，要看日志")
+          PYEOF
       - name: Build
         shell: bash
         run: |
