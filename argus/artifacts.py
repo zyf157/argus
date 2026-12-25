@@ -73,7 +73,7 @@ def _key(name: str) -> str:
 def absolute(shown: str, workspace: str | None) -> Path | None:
     """把日志里的显示路径还原成绝对路径（工作区内是相对路径，之外是 ~ 或绝对路径）。"""
     norm = paths.normalize_path(shown, workspace)
-    return Path(norm) if norm and os.path.isabs(norm) else None
+    return Path(norm) if norm and paths.is_local_absolute(norm) else None
 
 
 def _info(path: Path) -> tuple[str, int, datetime] | None:

@@ -474,6 +474,16 @@ class LedgerTests(Workspace):
         self.assertEqual(ledger.summary(a.changes), {"new": 4, "edited": 1, "deleted": 1, "outside": 1, "tracked": 0, "untracked": 0,
                                                     "sensitive": 1})
 
+    def test_absolute_paths_of_another_system_are_not_checked_on_this_disk(self):
+        """C:\\… 在 macOS / Linux 上、/home/… 在 Windows 上都不是本机的真实位置：不去磁盘上核实（判断不了就说判断不了），
+        更不因为“找不到”就写成已删除。以前在 Windows 上会拿 /home/… 到当前盘符下去找。"""
+        a = self.analyze("清理一下", [sh("rm -rf C:/Users/x/other"), sh("rm -rf /home/x/other")], summary="都删掉了。")
+        by = self.by_path(a)
+        native, foreign = ("C:/Users/x/other", "/home/x/other") if os.name == "nt" else ("/home/x/other", "C:/Users/x/other")
+        self.assertEqual((by[native].state, by[native].exists), ("已删除", False))    # 本机的写法：去找过，确实不在
+        self.assertEqual((by[foreign].state, by[foreign].exists), ("修改", None))     # 外来的写法：核实不了
+        self.assertEqual(by[foreign].ops, ["删除工作区外的文件"])                     # 删过这件事日志里有，照常列出来
+
     def test_undo_hints_without_git(self):
         a = self.analyze("改一下", [edit(str(self.ws / "a.py"), "x"), sh("git commit -m x")])
         (self.ws / "a.py").write_text("x", encoding="utf-8")

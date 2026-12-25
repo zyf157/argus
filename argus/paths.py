@@ -154,6 +154,15 @@ def is_within(path: str | None, root: str | None) -> bool:
     return p == r or p.startswith(r + "\\")
 
 
+def is_local_absolute(path: str) -> bool:
+    """这个写法的绝对路径能不能在本机磁盘上定位：只认当前系统的那一种。
+    Windows 的盘符路径（C:\\…）在 macOS / Linux 上、POSIX 的绝对路径（/Users/…）在 Windows 上都对不上真实位置：
+    normalize_path 照样认得它们（规则按前缀分类），但拿去磁盘上找，找的是一个不存在的地方。"""
+    if _WIN_ABS.match(path):
+        return IS_WIN
+    return not IS_WIN and path.startswith("/")
+
+
 def display_path(path: str | None) -> str:
     """给人看的路径：把 home 目录缩写成 ~。分隔符用当前系统的写法——显示路径还会被拿去取文件名、
     还原成绝对路径（见 artifacts.absolute），在 macOS / Linux 上写成反斜杠就全对不上了。"""

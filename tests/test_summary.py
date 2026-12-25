@@ -126,7 +126,9 @@ class ClauseTests(unittest.TestCase):
             self.assertEqual(line, "AI 共做了 38 步操作。")                 # 连第一句都放不下：也保留它，不给出空句
 
     def test_false_positives_do_not_enter_the_sentence(self):
-        a = run([sh("rm -rf C:/Users/x/other")], summary="没有删除任何文件。")
+        # 目标以 ~ 开头：两种系统上都能在本机磁盘上定位，清单才核实得了它确实不在。
+        # 换成 C:/… 的话，macOS / Linux 上核实不了（那不是本机的真实位置），就不会算成“已删除”
+        a = run([sh("rm -rf ~/test-gone/x")], summary="没有删除任何文件。")
         sid = a.session.sid
         self.assertIn("有 1 处高风险操作需要你确认", plain.one_liner(a))
         hit = next(f for f in a.findings if f.rule == "delete.outside")

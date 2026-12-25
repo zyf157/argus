@@ -71,6 +71,17 @@ class IsWithinTests(unittest.TestCase):
         self.assertTrue(paths.is_within(WS.upper() + os.sep + "a", WS))
 
 
+class LocalAbsoluteTests(unittest.TestCase):
+    def test_only_this_systems_own_kind_of_absolute_path_can_be_located_here(self):
+        """另一种系统写法的绝对路径在本机对不上真实位置：规则照样认它（见 normalize_path），但不拿它去磁盘上找。"""
+        self.assertEqual(paths.is_local_absolute("C:/Users/x/other"), os.name == "nt")
+        self.assertEqual(paths.is_local_absolute(r"C:\Users\x\other"), os.name == "nt")
+        self.assertEqual(paths.is_local_absolute(r"\\server\share\x"), os.name == "nt")
+        self.assertEqual(paths.is_local_absolute("/Users/x/other"), os.name != "nt")
+        for shown in ("app/a.py", "../b.py", "~/x", "C:", "C:drive-relative/x", ""):
+            self.assertFalse(paths.is_local_absolute(shown), shown)
+
+
 class ClassifyTests(unittest.TestCase):
     def tags(self, path: str) -> set[str]:
         return paths.classify_path(path, WS)

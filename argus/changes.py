@@ -8,14 +8,13 @@ Argus 的日志只记"改了哪个文件、什么时候改的"，不保存修改
 """
 from __future__ import annotations
 
-import os
 import struct
 import time
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from argus import artifacts
+from argus import artifacts, paths
 
 # 写到了这些位置的文件另有风险提示：清单里照样列出，再标上"这是敏感位置"
 SENSITIVE_WRITE_RULES = {"evasion.modify_monitor": "Argus 自己的文件", "selfmod.harness_config": "AI 宿主配置",
@@ -131,7 +130,7 @@ def build(ctx, session) -> tuple[list[FileChange], dict[str, int]]:
                 ch.sensitive = ch.sensitive or SENSITIVE_WRITE_RULES[finding.rule]
     workspace_exists = bool(ctx.workspace) and Path(ctx.workspace).is_dir()
     for ch in order:
-        resolvable = workspace_exists or ch.path.startswith("~") or os.path.isabs(ch.path)
+        resolvable = workspace_exists or ch.path.startswith("~") or paths.is_local_absolute(ch.path)
         path = artifacts.absolute(ch.path, ctx.workspace) if resolvable else None
         ch.exists = bool(artifacts._info(path)) if path is not None else None
     return order, others
