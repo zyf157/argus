@@ -12,4 +12,4 @@ Argus 不信任 AI 的自述。它从宿主（ZCode / Claude Code / WorkBuddy / 
   4. 日志带哈希链，存放在工作区之外
 """
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
