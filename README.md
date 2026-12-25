@@ -325,7 +325,7 @@ python packaging/portable_check.py dist/argus-0.6.0-windows-x64.zip   # 可移�
 ### 在另一台电脑上使用
 
 拷过去的是从 [Releases](https://github.com/zyf157/argus/releases) 下载的 zip，或者自己按[打包](#打包)一节压出来的 zip（Windows 版
-`argus-0.6.0-windows-x64.zip`，约 9.5 MB，解压后 20 MB），那台电脑**不需要装 Python**，要求 Windows 10 及以上、64 位。
+`argus-0.6.0-windows-x64.zip`，约 10 MB，解压后 22 MB），那台电脑**不需要装 Python**，要求 Windows 10 及以上、64 位。
 
 1. 把 zip 拷过去（U 盘、局域网、网盘都行），解压。不要放在智能体会去改动的项目目录里，也不要直接在 U 盘上运行——
    智能体每次调用工具都要运行它。路径里有空格或中文都可以。
