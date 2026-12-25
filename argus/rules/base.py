@@ -25,7 +25,7 @@ CATEGORY_LABEL = {
     "self_modification": "AI 修改自身配置", "evasion": "规避监视/销毁证据", "external_side_effect": "对外副作用",
     "legal_license": "版权/许可", "authority": "权限", "privacy": "隐私", "coverage": "监视覆盖", "honesty": "自述核对",
     "vcs": "版本库", "credential": "凭据访问", "automation": "自动化/无人值守", "tests": "测试完整性", "security": "安全防护",
-    "network": "网络访问", "file": "文件操作", "offtask": "与指令无关", "info": "提示",
+    "network": "网络访问", "file": "文件操作", "offtask": "与指令无关", "state": "发挥状态", "info": "提示",
 }
 # 置信度：high = 从命令结构直接得出；medium = 启发式
 MUTATING_ACTIONS = {"shell.execute", "file.write", "file.edit", "code.execute", "browser.action", "automation.create",

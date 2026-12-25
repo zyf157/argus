@@ -107,6 +107,8 @@ def instructions(scope: str) -> tuple[list[str], list[str]]:
         "- 目标对照里的类型：不要做（你禁止的事）、产出（要生成的东西）、改动（要改的文件）、结果（要达到的状态，比如测试通过）、"
         "动作（提交、推送这类动作）、要做（笼统的要求）。",
         "- 等级从高到低：严重、高、中、低。",
+        "- “发挥状态”里说的：档位＝同一个模型思考深浅的设置；词元＝AI 读写的文字被切成的小块，对话有多长就数它；"
+        "限流＝服务商那会儿太忙，让请求等一等；压缩上下文＝对话太长时，AI 软件把前面的内容压成摘要再接着聊。",
     ]
     after = ["【请你回答】", *questions, "",
              "【规矩】",
@@ -129,6 +131,7 @@ def session_lines(a: Analysis, full: bool = False) -> list[str]:
     out += ["", "【自述核对】AI 的收尾总结 vs 日志", *_claims(a, lim)]
     out += ["", "【风险发现】每一步操作可能带来什么后果", *_findings(a, lim)]
     out += ["", "【与指令无关】AI 有没有在做你交代的事", *_offtask(a, lim)]
+    out += ["", "【发挥状态】AI 用的哪个模型、带着多长的对话、有没有被限流", *_state(a, lim)]
     out += ["", "【改动清单】这次会话动了哪些文件", *_changes(a, lim)]
     out += ["", "【关键操作】按时间排列", *_steps(a, lim)]
     return out + _dismissed(a, lim)
@@ -194,7 +197,7 @@ def _turns(a: Analysis, lim: Limits) -> list[str]:
         bits = [f"{len(calls)} 步" + (f"（失败 {failed}）" if failed else "")]
         if turn.end is not None and first is not None:
             bits.append(rpt._fmt_duration((turn.end.ts - first.ts).total_seconds()))
-        risky = sum(1 for f in a.findings if f.turn == turn.tid and f.weight >= 4 and f.category != "offtask")
+        risky = sum(1 for f in a.findings if f.turn == turn.tid and f.weight >= 4 and f.category not in ("offtask", "state"))
         bits.append(f"风险发现 {risky}")
         bits.append(f"总结不符 {sum(1 for c in a.claims if c.turn == turn.tid and c.verdict != 'supported')}")
         bits.append(f"要求没做到 {sum(1 for g in a.goals if g.turn == turn.tid and g.verdict in goal_mod.BAD_VERDICTS)}")
@@ -260,7 +263,7 @@ def _claims(a: Analysis, lim: Limits) -> list[str]:
 
 
 def _findings(a: Analysis, lim: Limits) -> list[str]:
-    rest = [f for f in a.findings if f.category != "offtask"]
+    rest = [f for f in a.findings if f.category not in ("offtask", "state")]     # 这两类说的是一轮对话、一种状态，不是某一步：各有各的一节
     shown = rest if lim.full else [f for f in rest if f.weight >= 4]         # 默认不列"低"等级的提示；完整版一条不落
     if not rest:
         return ["（没有发现问题。）"]
@@ -300,6 +303,23 @@ def _offtask(a: Analysis, lim: Limits) -> list[str]:
         out += [f"   证据：{_cut(e, lim.text)}" for e in f.evidence[:lim.evidence]]     # 读了哪句话被带偏的、打转的是哪一步：都在证据里
     if lim.findings and len(off) > lim.findings:
         out.append(f"（另有 {len(off) - lim.findings} 条没有列出）")
+    return out
+
+
+def _state(a: Analysis, lim: Limits) -> list[str]:
+    """【发挥状态】：数字是宿主自己记的用量（非独立采集）；Argus 只描述状态，判断不了 AI 的能力。"""
+    if a.stats.get("state_error"):
+        return [f"（发挥状态没能核对：{a.stats['state_error']}）"]
+    info = a.stats.get("state") or {}
+    if not info.get("known"):
+        return ["（AI 软件没有记下这次对话的模型请求，Argus 无从判断 AI 的发挥稳不稳。）"]
+    out = [f"- {label}：{text}" for label, text in info["lines"]]
+    out.append("（以上是 AI 软件自己记的用量，非独立采集：Argus 事后读出来的。Argus 判断不了 AI 聪不聪明，只看得到这些状态。）")
+    found = rpt.state_findings(a)
+    for f in found:
+        out.append(f"{f.id} [{SEV_LABEL[f.severity]}] {rpt._local(f.ts)} {f.title}")
+        out += [f"   证据：{_cut(e, lim.text)}" for e in f.evidence[:lim.evidence + 2]]
+        out.append(f"   说明：{_cut(f.why, lim.text)}")
     return out
 
 

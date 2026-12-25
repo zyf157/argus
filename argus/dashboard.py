@@ -29,7 +29,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from argus import __version__, analyze, brief, changes as ledger, config, coverage, hostlog, hosts, marks, paths, plain, report as rpt, titles
+from argus import __version__, analyze, brief, changes as ledger, config, coverage, hostlog, hosts, marks, paths, plain, report as rpt, titles, usage
 from argus import alerts as alert_mod
 from argus.classify import tool_action
 from argus.events import Event, build_sessions, from_records
@@ -194,6 +194,7 @@ class State:
             except Exception:                                                   # 宿主记录读不了不影响 hook 记录的展示
                 pass
         titles.apply(sessions, self.home)
+        usage.attach(sessions, self.home)     # 宿主记了模型请求的（ZCode）才有：发挥状态（换模型、限流、上下文）靠它
         marked = self._marks()                     # 你标过的误报 / 属实：分析之后套上去，标一条不用重新分析
         analyses: dict[str, Analysis] = {}
         cache: dict[str, tuple[tuple, Analysis]] = {}
@@ -230,9 +231,10 @@ class State:
 
     def _reused(self, sid: str, key: tuple, session) -> Analysis | None:
         """这个会话的事件还是上次分析时那一批记录（key 见 _events_key）：沿用上次的结论。
-        名称变了就只换名称，不重新分析。返回的都是新对象或上次的对象，不会去改正在被请求读取的那一份。"""
+        名称变了就只换名称，不重新分析。宿主记的模型请求多了或变了（事件不一定跟着变：模型还在想、只是被限流重试），
+        发挥状态的结论会变：重新分析。返回的都是新对象或上次的对象，不会去改正在被请求读取的那一份。"""
         hit = self._cache.get(sid)
-        if hit is None or hit[0] != key:
+        if hit is None or hit[0] != key or usage.key(hit[1].session.requests) != usage.key(session.requests):
             return None
         old = hit[1].session
         if (old.title, old.title_source) == (session.title, session.title_source):

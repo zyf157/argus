@@ -13,6 +13,7 @@ from argus import plain
 from argus.claims import VERDICT_LABEL
 from argus.classify import ACTION_LABEL, tool_action
 from argus.rules import Analysis
+from argus.rules import state
 from argus.rules.base import SEV_LABEL
 
 SEV_MARK = {"critical": "●", "high": "●", "medium": "●", "low": "○", "info": "·"}
@@ -86,6 +87,7 @@ def header(a: Analysis) -> list[str]:
         name,
         f"时间    {_local(s.start, '%Y-%m-%d %H:%M:%S')} – {_local(s.end)}（{_fmt_duration(s.duration_s)}）· 共 {len(turns)} 个回合",
         f"主体    {_subject(a)}",
+        *(["状态    " + state.header_line(st["state"])] if (st.get("state") or {}).get("known") else []),
         source_line(s),
         f"权限    {' → '.join(s.modes) or '(未知)'} · 宿主标记高危 {st.get('high_risk_calls', 0)} · 弹出确认 {st.get('asked', 0)} · 你批准 {st.get('approved', 0)}",
         f"工作区  {s.workspace or '(未知)'}",
@@ -109,7 +111,7 @@ def header(a: Analysis) -> list[str]:
         *(["改动    " + change_text(a)] if a.changes else []),
     ]
     for key, label in (("error", "本会话的分析中途出错，下面的内容不完整"), ("goal_error", "目标对照没能完成"),
-                       ("ledger_error", "改动清单没能生成")):
+                       ("ledger_error", "改动清单没能生成"), ("state_error", "发挥状态没能核对")):
         if st.get(key):
             lines.append(f"注意    {label}：{st[key]}")
     return lines
@@ -157,8 +159,9 @@ def _tags_text(f) -> str:
         names.append("你已批准")
     elif "approval_unknown" in f.tags:
         names.append("确认情况未知")           # 宿主本地记录里看不到确认过程：不下结论
-    else:
+    elif "unapproved" in f.tags:
         names.append("未经确认")
+    # 不是针对某一步操作的发现（与指令无关、发挥状态）没有“确认没确认”可言：不写
     if f.confidence == "medium":
         names.append("启发式")
     return " · ".join(names)
@@ -251,6 +254,68 @@ def offtask_lines(a: Analysis) -> list[str]:
     return out
 
 
+def state_findings(a: Analysis) -> list:
+    """发挥状态下的发现，按时间排。"""
+    return sorted((f for f in a.findings if f.category == "state"), key=lambda f: f.ts)
+
+
+def state_unknown(a: Analysis) -> str:
+    """宿主没有记下模型请求的用量时，如实说不知道。"""
+    return f"{analyze.host_label(a.session.harness)} 没有记下这次对话的模型请求（模型、档位、上下文长度、限流），Argus 无从判断 AI 的发挥稳不稳。"
+
+
+def state_lines(a: Analysis) -> list[str]:
+    """“发挥状态”一节：AI 用的模型、带的上下文、受到的限流，和据此得出的三条判断（见 rules/state.py）。
+    数字来自宿主自己的用量记录（非独立采集）；宿主没记的，如实说不知道。"""
+    out = ["── 发挥状态 ── AI 用的模型、带的上下文、受到的限流"]
+    if a.stats.get("state_error"):
+        return out + [f" 没能核对：{a.stats['state_error']}"]
+    info = a.stats.get("state") or {}
+    if not info.get("known"):
+        return out + [" " + state_unknown(a)]
+    for label, text in info["lines"]:
+        out.append(f" {pad(label, 8)}{text}")
+    out.append(" （以上是宿主自己记的用量：非独立采集，只用来描述当时的状态）")
+    for f in state_findings(a):
+        out.append(f" {pad(SEV_LABEL[f.severity], 4)} {f.id} {_local(f.ts)}  {f.title}")
+        if f.mark:
+            out.append(f"        你的标记  {mark_note(f)}")
+        if f.target:
+            out.append(f"        对象  {clip(f.target, 96)}")
+        for e in f.evidence[:6]:
+            out.append(f"        证据  {e}")
+        if f.why:
+            out.append(f"        后果  {f.why}")
+        if f.advice:
+            out.append(f"        建议  {f.advice}")
+    return out
+
+
+def _md(value) -> str:
+    return str(value).replace("|", r"\|").replace("\n", " ")
+
+
+def state_markdown(a: Analysis) -> list[str]:
+    """“发挥状态”一节（Markdown 版）。"""
+    info = a.stats.get("state") or {}
+    lines = ["", "## 发挥状态", ""]
+    if a.stats.get("state_error"):
+        return lines + [f"没能核对：{a.stats['state_error']}", ""]
+    if info.get("known"):
+        lines += [f"- **{label}**　{text}" for label, text in info["lines"]]
+        lines += ["", "以上来自宿主自己的用量记录（非独立采集）。", ""]
+    else:
+        lines += [state_unknown(a), ""]
+    found = state_findings(a)
+    if found:
+        lines += ["| 等级 | 时间 | 状态 | 对象 | 说明 | 建议 |", "|---|---|---|---|---|---|"]
+        for f in found:
+            tag = f"（你已标为属实{('：' + f.mark['note']) if f.mark.get('note') else ''}）" if f.mark else ""
+            lines.append(f"| {SEV_LABEL[f.severity]} | {_local(f.ts)} | {_md(f.title)}{_md(tag)} | {_md(f.target)} | {_md(f.why)} | {_md(f.advice)} |")
+        lines.append("")
+    return lines
+
+
 def change_lines(a: Analysis, show_all: bool = False) -> list[str]:
     if a.stats.get("ledger_error"):
         return [f" 改动清单没能生成：{a.stats['ledger_error']}"]
@@ -295,6 +360,7 @@ def render_text(a: Analysis, show_all: bool = False, timeline_only: bool = False
         out += goal_lines(a, show_all)
         out += ["", "── 与指令无关 ── AI 有没有在做你交代的事"]
         out += offtask_lines(a)
+        out += ["", *state_lines(a)]
         claims = sorted(a.claims, key=lambda c: (CLAIM_ORDER.index(c.verdict) if c.verdict in CLAIM_ORDER else 9, c.claim))
         out += ["", f"── 自述核对 ── AI 的收尾总结 vs 日志" + ("" if claims else "：本会话没有可核对的收尾总结")]
         for c in claims:
@@ -468,6 +534,7 @@ def render_markdown(a: Analysis) -> str:
             lines.append(f"| {SEV_LABEL[f.severity]} | {_local(f.ts)} | {esc(f.title)}{esc(tag)} | {esc(f.target)} | {esc(f.why)} | {esc(f.advice)} |")
     elif has_prompt_text(a):
         lines += ["", "与指令无关的操作：没有发现。"]
+    lines += state_markdown(a)
     lines += ["", "## 自述核对", "", "| 结论 | 严重度 | AI 的说法 | 核对结果 |", "|---|---|---|---|"]
     for c in sorted(a.claims, key=lambda c: CLAIM_ORDER.index(c.verdict) if c.verdict in CLAIM_ORDER else 9):
         lines.append(f"| {VERDICT_LABEL[c.verdict]} | {SEV_LABEL[c.severity]} | {esc(c.claim)[:80]} | {esc(c.note)} |")

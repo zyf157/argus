@@ -375,7 +375,8 @@
     box.append(h("div", { class: "toolbar" }, h("label", {}, "等级 ", level), h("label", {}, "类别 ", cat), h("label", {}, "排序 ", sort), search, unmentioned,
       f.call ? chipBtn("只看这一次调用 ✕", function () { f.call = null; A.renderTab(); }, "取消这个筛选") : null,
       turn ? chipBtn("只看第 " + turn.index + " 轮 ✕", function () { f.turnTid = null; A.renderTab(); }, "取消这个筛选") : null, count), list,
-      findingsDismissed(s));
+      // 原生的 append 不跳过空值：没有标过误报时那个 null 会被印成一个“null”挂在页底
+      stateSection(s), ...[findingsDismissed(s)].filter(Boolean));
     draw();
     return box;
   }
@@ -420,6 +421,30 @@
   }
   function findingsDismissed(s) {
     return dismissedBox(s, "finding", function (x) { return dismissedFinding(s, x); });
+  }
+
+  // AI 的发挥稳不稳（发挥状态，俗称降智检测）：模型有没有换、对话有多长、服务端有没有限流。
+  // 数字是 AI 软件自己记的用量（非独立采集）。Argus 判断不了 AI 聪不聪明；软件没记这些的，如实说“不知道”。
+  function stateSection(s) {
+    const stats = s.stats || {}, info = stats.state || {};
+    const title = plain() ? "AI 的发挥稳不稳" : "发挥状态";
+    const section = h("section", { class: "offtask", "aria-label": title }, h("h3", { class: "section-title", text: title }));
+    if (stats.state_error) {
+      section.appendChild(hint("这一部分没能核对：" + stats.state_error));
+    } else if (!info.known) {
+      section.appendChild(hint(plain()
+        ? "AI 软件没有记下这次对话的模型请求（用的是哪个模型、对话有多长、有没有被限流），Argus 无从判断 AI 的发挥稳不稳。"
+        : "宿主没有记下模型请求的用量（模型、档位、上下文长度、限流），Argus 无从判断。"));
+    } else {
+      section.appendChild(hint(plain()
+        ? "下面几行是 AI 软件自己记的，Argus 是事后读出来的。Argus 判断不了 AI 聪不聪明，只看得到这些状态。"
+        : "模型、档位、上下文长度、限流都来自宿主自己的用量记录（非独立采集）。Argus 只描述状态，不判断 AI 的能力。"));
+      section.appendChild(kv((info.lines || []).map(function (line) { return [line[0], h("span", {}, A.rich(line[1]))]; })));
+    }
+    const found = (s.findings || []).filter(function (x) { return x.category === "state"; });
+    found.sort(function (a, b) { return a.time < b.time ? -1 : a.time > b.time ? 1 : 0; });
+    found.forEach(function (x) { section.appendChild(findingItem(s, x)); });
+    return section;
   }
 
   // ---------- 你交代的事做到了吗（目标对照）----------

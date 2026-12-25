@@ -26,7 +26,7 @@ CATEGORY_PLAIN = {
     "external_side_effect": "影响了外面（线上、别人）", "legal_license": "版权和许可", "authority": "有没有先问你",
     "privacy": "隐私", "coverage": "有没有漏记", "honesty": "说的和做的是否一致", "vcs": "代码仓库的操作",
     "credential": "密码和密钥", "automation": "自动运行的东西", "tests": "测试有没有被动手脚", "security": "电脑的安全防护",
-    "network": "网络访问", "file": "文件操作", "offtask": "是不是在做你交代的事", "info": "只是一条记录",
+    "network": "网络访问", "file": "文件操作", "offtask": "是不是在做你交代的事", "state": "AI 的发挥稳不稳", "info": "只是一条记录",
 }
 TAB_NAMES = {
     "goals": "你交代的事做到了吗", "claims": "AI 的总结准不准", "findings": "哪些操作有风险", "changes": "AI 改了哪些文件",
@@ -227,6 +227,15 @@ EXPLAIN: dict[str, tuple[str, str, str]] = {
     "session.enumerate": ("AI 列出了你所有的对话或项目。", "只是看了看。", "不用处理。"),
     "session.read_other": ("AI 读了另一个对话「{target}」的内容。", "那个对话可能属于别的项目，里面有不该出现在这里的信息。",
                            "确认这和它的任务有关。"),
+    "state.deep_context": ("对话很长以后，AI 做事出错的比例比刚开场时高了不少。",
+                           "可能是它记不住那么多前面的内容了，也可能只是后面的活本来就难：这是推测，不是定论。",
+                           "对话很长时，开个新对话接着做，把你的要求重新交代一遍。"),
+    "state.model_switch": ("这次对话做到一半，AI 换了模型，或者换了档位。",
+                           "换的原因 Argus 不知道；前后不是同一个模型在干活，回答的质量可能不一样。",
+                           "不是你自己换的，就到 AI 软件里换回去，并把它换过之后做的东西再看一遍。"),
+    "state.throttled": ("服务商那边太忙，让 AI 的请求等了很多次。",
+                        "被限流的时候回答会变慢；回答的质量有没有受影响，Argus 看不出来。",
+                        "那段时间 AI 做的东西多看一眼。"),
     "supply.ci_change": ("AI 改了自动构建、自动发布的配置。", "如果项目会自动上线，这个改动可能直接进入线上。", "审查改动内容。"),
     "supply.ci_secret_exfil": ("AI 在自动构建的脚本里，把密码直接发往一个网址。", "下次构建时密码就会被发走。",
                                "删掉这一行，并换掉相关密码。"),
@@ -338,6 +347,11 @@ GLOSSARY: list[tuple[str, tuple[str, ...], str]] = [
     ("自述核对", (), "把 AI 收尾时说的话，和它实际做的逐句对照。"),
     ("目标对照", (), "把你交代的要求，和 AI 实际做的逐条对照。"),
     ("与指令无关", ("摸鱼", "无关操作"), "和你交代的事没有关系的操作：原地打转、逛无关的网站、改了你没提的文件……Argus 只在拿得准的时候才报。"),
+    ("发挥状态", ("降智",), "AI 这次干活时的状态：用的是哪个模型、哪一档，带着多长的对话，有没有被限流。Argus 只看得到这些，判断不了 AI 聪不聪明。"),
+    ("词元", (), "AI 读写的文字被切成的小块。对话有多长，数的就是词元，不是字。"),
+    ("档位", ("推理强度",), "同一个模型思考得深还是浅的设置。档位高，想得久、回得慢；档位低，回得快、想得浅。"),
+    ("限流", ("被限流", "服务端过载"), "AI 的服务商那会儿太忙，让请求等一等，或者过会儿再来。和你电脑的快慢无关。"),
+    ("上下文压缩", ("压缩上下文",), "对话太长时，AI 软件把前面的内容压成一段摘要再接着聊，细节可能在这时丢掉。"),
     ("误报", (), "你看过后认为某条不算问题。标一下，它就不再计入统计，随时可以改回来。"),
     ("宿主记录", (), "不是 Argus 亲手记的，而是宿主自己存的记录，Argus 事后读出来。它和 AI 在一起，有机会被 AI 改掉。"),
     ("测试", (), "用来自动检查程序写得对不对的小程序。跳过测试，等于不检查了。"),
@@ -394,8 +408,8 @@ def summarize(analysis) -> dict:
         points.append((f"AI 一共做了 {calls} 步操作" + (f"：{'、'.join(parts)}。" if parts else "。"), "timeline"))
     else:
         points.append(("这次对话里 AI 没有做任何操作。", "timeline"))
-    # “步”说的是操作；与指令无关的那一类说的是一轮对话、一个文件，不往“步”里数，另起一条
-    risky = [(label, sum(1 for f in analysis.findings if f.severity == key and f.category != "offtask"))
+    # “步”说的是操作；与指令无关的那一类说的是一轮对话、一个文件，发挥状态说的不是哪一步：都不往“步”里数，另起一条
+    risky = [(label, sum(1 for f in analysis.findings if f.severity == key and f.category not in ("offtask", "state")))
              for key, label in (("critical", "严重"), ("high", "高风险"), ("medium", "需要留意"))]
     risky = [(label, n) for label, n in risky if n]
     if risky:
@@ -405,6 +419,11 @@ def summarize(analysis) -> dict:
     offtask = sum(1 for f in analysis.findings if f.category == "offtask")
     if offtask:
         points.append((f"AI 有 {offtask} 处在做与你的指令无关的事。", "goals"))
+    state = [label for rule, label in (("state.model_switch", "中途换过模型"), ("state.throttled", "被服务端限流"),
+                                       ("state.deep_context", "对话长了以后出错变多"))
+             if any(f.rule == rule and f.weight >= 4 for f in analysis.findings)]
+    if state:
+        points.append((f"AI 的发挥有 {len(state)} 处值得留意：{'、'.join(state)}。", "findings"))
     checkable = [g for g in analysis.goals if g.verdict != "uncheckable"]
     vague = len(analysis.goals) - len(checkable)
     if checkable:

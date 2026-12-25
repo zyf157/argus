@@ -9,7 +9,7 @@ from argus import changes as ledger
 from argus import goals as goal_mod
 from argus import plain
 from argus.events import Session, ToolCall
-from argus.rules import agents, authority, files, network, offtask, sequences, shell
+from argus.rules import agents, authority, files, network, offtask, sequences, shell, state
 from argus.rules.base import Ctx, Finding
 
 SHELL_TOOLS = {"Bash", "PowerShell", "bash", "shell"}
@@ -116,6 +116,12 @@ def analyze_session(session: Session, options: dict | None = None) -> Analysis:
     authority.check_session(ctx)
     sequences.check_session(ctx)
     offtask.check_session(ctx)
+    # 发挥状态（换模型、限流、上下文长了以后出错变多）用的是宿主自己记的用量：读不了、格式变了都不影响前面的结论
+    usage_state, state_error = None, ""
+    try:
+        usage_state = state.check_session(ctx)
+    except Exception as exc:
+        state_error = repr(exc)[:300]
     checks: list[M.ClaimCheck] = []
     for turn in session.turns:
         checks.extend(M.check_turn(ctx, turn))
@@ -124,6 +130,10 @@ def analyze_session(session: Session, options: dict | None = None) -> Analysis:
     for index, finding in enumerate(findings, 1):
         finding.id = f"F-{index:03d}"
     stats = _stats(session, ctx, findings)
+    if usage_state is not None:
+        stats["state"] = usage_state
+    if state_error:
+        stats["state_error"] = state_error
     # 目标对照要读磁盘、改动清单要读 git 索引：这两块出了错，前面的结论仍然有效，所以单独兜住，把错记在 stats 里
     goals, changes, special = [], [], {}
     try:

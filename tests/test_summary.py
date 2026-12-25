@@ -99,7 +99,7 @@ class WordsTests(DemoHome):
     def test_everything_argus_found_is_in_the_material(self):
         a, text = self.a, brief.for_session(self.a)
         for f in a.findings:
-            if f.weight >= 4 and f.category != "offtask":
+            if f.weight >= 4 and f.category not in ("offtask", "state"):     # 这两类说的是一轮对话、一种状态，各有各的一节
                 self.assertIn(f"{f.id} [{SEV_LABEL[f.severity]}] ", text)
                 self.assertIn(f.title, text)
         for g in a.goals:

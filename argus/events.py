@@ -262,6 +262,8 @@ class Session:
     turns: list[Turn] = field(default_factory=list)
     title: str = ""                 # 这个会话在智能体界面里的名称；智能体没有命名时是首条指令（见 titles.py）
     title_source: str = ""          # 名称的出处：宿主 id，或 "prompt"（取自首条指令）
+    requests: list = field(default_factory=list)    # 宿主自己记下的模型请求（模型、档位、上下文长度、限流；见 usage.py）。
+    #                                               不是 hook 采的（非独立采集）；只有记这种数据的宿主才有，按时间排好
 
     @property
     def start(self) -> datetime:

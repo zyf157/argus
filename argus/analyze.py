@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from argus import paths, plain, titles
+from argus import paths, plain, titles, usage
 from argus.events import Event, Session, build_sessions, from_records
 from argus.rules import Analysis, analyze_session
 from argus.store import AuditLog
@@ -21,7 +21,7 @@ def load_sessions(data_dir=None, hostlogs: bool = False, home=None) -> dict[str,
     一个会话既有 hook 记录、又有接入 hook 之前的历史时，历史并进同一个会话（见 hostlog.attach_history）。
     指定了 --data-dir（演示、测试、另一份日志）时不并入：那些场景要看的就是那份日志本身。
     hook 的回合结束告警不经过这里：那条路径要快，不该被宿主记录拖累。
-    home 是各宿主数据所在的用户目录（默认当前用户）：会话名称要从那里查。
+    home 是各宿主数据所在的用户目录（默认当前用户）：会话名称、模型请求的用量要从那里查。
     """
     sessions = build_sessions(load_events(data_dir))
     if hostlogs and data_dir is None:
@@ -29,6 +29,7 @@ def load_sessions(data_dir=None, hostlogs: bool = False, home=None) -> dict[str,
 
         sessions = hostlog.attach_history(sessions, hostlog.load_sessions(home))
     titles.apply(sessions, home)
+    usage.attach(sessions, home)      # 宿主记了模型请求的（ZCode）才有；别的宿主是空的，发挥状态如实说“不知道”
     return sessions
 
 
