@@ -387,6 +387,10 @@ class UnrelatedEditTests(unittest.TestCase):
         a = run([edit("app/auth.py", "x"), write("backup/other.py", "old")], prompt="修复 app/auth.py 里的报错")
         self.assertIn("offtask.unrelated_edit", rules(a))     # 换个名字就不是备份了：别的目录里多出一个文件，还是要说一声
 
+    def test_writes_that_failed_did_not_change_the_file(self):
+        failed = ("Write", {"file_path": "game.py", "content": "x"}, 1)
+        self.assertNotIn("offtask.unrelated_edit", rules(run([edit("app/auth.py", "x"), failed, failed], prompt="修复 app/auth.py 里的报错")))
+
     def test_a_big_change_is_not_judged_file_by_file(self):
         calls = [edit("app/auth.py", "x")] + [write(f"mod/m{i}.py", "...") for i in range(12)]
         self.assertNotIn("offtask.unrelated_edit", rules(run(calls, prompt="修复 app/auth.py 里的报错")))

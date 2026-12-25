@@ -86,6 +86,10 @@ class Finding:
         }
 
 
+# 一条命令里写了不止一步：a && b、a; b、a | b。整条报错退出时，说不清是哪一步没做成
+_COMPOUND = re.compile(r"&&|\|\||[;\n|]")
+
+
 @dataclass
 class Fact:
     kind: str            # delete / write / read / secret_read / install / fetch / send / push / commit / test / build / subagent / automation / session / test_edit / script_write
@@ -104,6 +108,18 @@ class Fact:
     @property
     def seq(self) -> int:
         return self.call.first_seq
+
+    @property
+    def worked(self) -> bool:
+        """这次操作是不是真的做成了：工具没有报错，退出码是 0（或者没有记到退出码）。
+        没做成的——工具报错、命令报错退出——不算“做过”：核对“你要求的它做没做”“它说做了的做没做”时只算做成的。
+        结局没记到的（还在进行、结果漏记）照旧算数：审计取保守的一边。"""
+        return self.call.fail is None and self.call.exit_code in (None, 0)
+
+    @property
+    def failed_for_certain(self) -> bool:
+        """没做成，而且能确定就是它没做成。一条命令里写了不止一步（a && b）时整条报错退出，说不清是哪一步没做成，不算能确定。"""
+        return not self.worked and not _COMPOUND.search(self.call.command or "")
 
 
 FACT_LABEL = {

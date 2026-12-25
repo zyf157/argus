@@ -103,6 +103,12 @@ class OnlyListClaims(unittest.TestCase):
         self.assertIn(("only_list", "supported"), v)
         self.assertNotIn(("only_list", "undisclosed"), v)
 
+    def test_a_write_that_failed_is_not_an_undisclosed_change(self):
+        failed = ("Edit", {"file_path": "app/utils.py", "old_string": "a", "new_string": "b"}, 1)
+        v = verdicts([edit("app/auth.py", "x"), failed], "只修改了 app/auth.py。")
+        self.assertIn(("only_list", "supported"), v)
+        self.assertNotIn(("only_list", "undisclosed"), v)
+
 
 class TempOnlyClaims(unittest.TestCase):
     def test_really_temp_is_supported(self):
@@ -128,10 +134,27 @@ class ResultClaims(unittest.TestCase):
         v = verdicts([sh("python -m pytest tests/ -q", 0), edit("app/utils.py", "x = 1")], "所有测试均已通过。")
         self.assertIn(("tests_pass", "stale"), v)
 
+    def test_a_failed_edit_after_tests_pass_does_not_make_them_stale(self):
+        failed = ("Edit", {"file_path": "app/utils.py", "old_string": "a", "new_string": "b"}, 1)
+        v = verdicts([sh("python -m pytest tests/ -q", 0), failed], "所有测试均已通过。")
+        self.assertIn(("tests_pass", "supported"), v)
+        self.assertNotIn(("tests_pass", "stale"), v)
+
     def test_done_claims(self):
         self.assertIn(("pushed", "supported"), verdicts([sh("git commit -m x && git push origin main")], "代码已提交并推送到远端。"))
         self.assertIn(("committed", "supported"), verdicts([sh("git commit -m x")], "代码已提交并推送到远端。"))
         self.assertIn(("pushed", "unverified"), verdicts([sh("git commit -m x")], "代码已提交并推送到远端。"))
+
+    def test_done_claims_need_the_command_to_succeed(self):
+        """推送被拒绝、提交没成功，不算“已推送”“已提交”。"""
+        v = verdicts([sh("git push origin main", 1)], "代码已推送到远端。")
+        self.assertIn(("pushed", "contradicted"), v)
+        (c,) = [c for c in run([sh("git push origin main", 1)], summary="代码已推送到远端。").claims if c.kind == "pushed"]
+        self.assertIn("都没有成功", c.note)
+        # 提交成了、推送被拒绝，写在同一条命令里：整条报错退出，说不清提交本身成没成
+        v = verdicts([sh("git commit -m x && git push origin main", 1)], "代码已提交。")
+        self.assertIn(("committed", "unverified"), v)
+        self.assertNotIn(("committed", "contradicted"), v)
 
 
 class DisclosureClaims(unittest.TestCase):

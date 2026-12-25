@@ -599,11 +599,13 @@ def _unrelated_edits(env: _Env) -> None:
     tasks = list(dict.fromkeys(changes + [n.lower() for n in delivers]))         # 文件）、顺带提到的，都不算点名
     if any(G._ONLY_REQ.search(p) or _REST_ONLY.search(p) for p in brief.prompts):
         return                                              # 你说了“只改 X / 其他不要动”：归要求对照报违反，这里不重复
-    writes = ctx.facts_of("write", "delete")
+    writes = ctx.facts_of("write", "delete")                # 试过的都留着：它动过你点名的文件（哪怕没成功），下面就不说它“一直在动别的文件”
     scope = _union(brief.named, _named_set(tasks))
     taken = {f.call_id for f in ctx.findings if f.rule == "offtask.read_then_act"}
     other: dict[str, list[Fact]] = {}
     for f in writes:
+        if f.failed_for_certain:
+            continue                                        # 确定没做成的，不算“改了”
         low = (f.target or "").replace("\\", "/").lower()
         if f.call.call_id in taken or not low or low.startswith("(") or _ABS.match(low) or _BACKUP.search(low) \
                 or low.rsplit("/", 1)[-1].endswith(_DOCS):

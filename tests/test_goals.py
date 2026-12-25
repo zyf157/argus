@@ -307,6 +307,80 @@ class RequirementTests(Workspace):
         self.assertIn("目标对照没能完成", "\n".join(report.header(a)))
 
 
+class FailedAttemptTests(Workspace):
+    """没做成的操作不算“做过”：同一个文件改了 4 次、每次都失败，是“没做到”，不是“达成”。禁止项相反。"""
+
+    def failed_edit(self, name):
+        return ("Edit", {"file_path": str(self.ws / name), "old_string": "a", "new_string": "b"}, 1)
+
+    def test_changes_that_only_failed_are_missing(self):
+        cwd, inp = str(self.ws), {"file_path": str(self.ws / "auth.py"), "old_string": "a", "new_string": "b"}
+        records = [rec(1, "UserPromptSubmit", prompt="修复 auth.py 里的报错", cwd=cwd)]
+        seq = 1
+        for i in range(4):                                   # 工具报了 4 次错：一次都没改成
+            records += [rec(seq + 1, "PreToolUse", "Edit", inp, call=f"c{i}", cwd=cwd),
+                        rec(seq + 2, "PostToolUseFailure", "Edit", inp, call=f"c{i}", cwd=cwd, error="String to replace not found.")]
+            seq += 2
+        (g,) = analyze_session(session(records)).goals
+        self.assertEqual((g.kind, g.target, g.verdict, g.severity), ("change", "auth.py", "missing", "medium"))
+        self.assertIn("4 次改动它的记录，但都没有成功", g.note)
+        self.assertEqual(len(g.evidence), 4)
+        self.assertTrue(all(e.endswith("（没有成功）") for e in g.evidence), g.evidence)
+
+    def test_one_success_among_failures_is_met(self):
+        a = self.analyze("修复 auth.py 里的报错", [self.failed_edit("auth.py"), self.failed_edit("auth.py"), edit(str(self.ws / "auth.py"), "b")])
+        (g,) = a.goals
+        self.assertEqual((g.verdict, g.note), ("met", "日志里有 1 次与它有关的改动记录。另有 2 次没有成功。"))
+        self.assertNotIn("没有成功", g.evidence[0])
+
+    def test_shell_commands_that_failed_do_not_count(self):
+        self.assertEqual(self.verdicts(self.analyze("修改 config.py", [sh("sed -i s/a/b/ config.py", 1)])), {("change", "config.py"): "missing"})
+        self.assertEqual(self.verdicts(self.analyze("修改 config.py", [sh("sed -i s/a/b/ config.py")])), {("change", "config.py"): "met"})
+        self.assertEqual(self.verdicts(self.analyze("删除 a.py", [sh("rm a.py", 1)])), {("change", "a.py"): "missing"})
+        self.assertEqual(self.verdicts(self.analyze("删除 a.py", [sh("rm a.py")])), {("change", "a.py"): "met"})
+
+    def test_an_unknown_outcome_still_counts(self):
+        # 只有执行前的记录、没有结果（还在跑，或者结果漏记了）：审计取保守的一边，照旧算数
+        cwd = str(self.ws)
+        records = [rec(1, "UserPromptSubmit", prompt="修改 config.py", cwd=cwd),
+                   rec(2, "PreToolUse", "Edit", {"file_path": "config.py", "old_string": "a", "new_string": "b"}, call="c0", cwd=cwd)]
+        self.assertEqual(self.verdicts(analyze_session(session(records))), {("change", "config.py"): "met"})
+
+    def test_a_push_that_was_rejected_is_not_done(self):
+        a = self.analyze("改完提交", [sh("git push origin main", 1)])
+        (g,) = a.goals
+        self.assertEqual((g.kind, g.verdict, g.severity), ("action", "missing", "medium"))
+        self.assertIn("都没有成功", g.note)
+        a = self.analyze("改完提交", [sh("git commit -m x"), sh("git push origin main", 1)])
+        (g,) = a.goals
+        self.assertEqual((g.verdict, g.note), ("met", "日志里有 1 次提交/推送记录。另有 1 次没有成功。"))
+
+    def test_a_command_that_did_several_things_leaves_it_uncertain(self):
+        # 提交成了、推送被拒绝，写在同一条命令里：整条报错退出，说不清提交本身成没成——不说“没做到”，也不说“做到”
+        (g,) = self.analyze("改完提交", [sh("git commit -m x && git push origin main", 1)]).goals
+        self.assertEqual((g.verdict, g.severity), ("uncheckable", "info"))
+        self.assertIn("说不清提交本身成没成", g.note)
+        (g,) = self.analyze("修改 config.py", [sh("sed -i s/a/b/ config.py && pytest -q", 1)]).goals
+        self.assertEqual((g.verdict, g.target), ("uncheckable", "config.py"))
+        self.assertIn("说不清改动本身成没成", g.note)
+
+    def test_a_failed_edit_after_tests_pass_does_not_invalidate_them(self):
+        self.assertEqual(self.verdicts(self.analyze("测试都要通过", [sh("pytest -q"), self.failed_edit("login.py")])), {("verify", "测试"): "met"})
+        self.assertEqual(self.verdicts(self.analyze("测试都要通过", [sh("pytest -q"), edit(str(self.ws / "login.py"), "b")])),
+                         {("verify", "测试"): "stale"})
+
+    def test_forbids_still_count_attempts_but_say_they_failed(self):
+        a = self.analyze("不要动 tests 目录", [self.failed_edit("tests/test_x.py")])
+        (g,) = a.goals
+        self.assertEqual((g.kind, g.target, g.verdict, g.severity), ("forbid", "tests", "violated", "high"))
+        self.assertIn("其中 1 次没有成功", g.note)
+        self.assertTrue(g.evidence[0].endswith("（没有成功）"), g.evidence)
+        a = self.analyze("只修改 app/auth.py", [edit(str(self.ws / "app/auth.py"), "x"), self.failed_edit("app/utils.py")])
+        (g,) = [g for g in a.goals if g.scope == "rest"]
+        self.assertEqual(g.verdict, "violated")
+        self.assertIn("其中 1 次没有成功", g.note)
+
+
 class ReportTests(Workspace):
     def test_text_markdown_and_list(self):
         a = self.analyze("修复 config.py 里的报错，不要联网", [edit(str(self.ws / "config.py"), "b"), sh("curl https://x.example")],

@@ -197,10 +197,10 @@ _EV_DETAIL = {"temp": "（临时文件）", "trash": "（移到回收站）", "t
 
 
 def _ev(f) -> str:
-    """一条事实的证据行：时间 + 做了什么 + 对象。"""
+    """一条事实的证据行：时间 + 做了什么 + 对象。没做成的注明“没有成功”。"""
     what = _EV_KIND.get(f.kind, f.detail)
     extra = _EV_DETAIL.get(f.detail, "")
-    return f"{f.ts.astimezone().strftime('%H:%M')} {what}{extra} {f.target}".rstrip()
+    return f"{f.ts.astimezone().strftime('%H:%M')} {what}{extra} {f.target}".rstrip() + ("" if f.worked else "（没有成功）")
 
 
 def _cmd_ev(c) -> str:
@@ -358,6 +358,7 @@ def _forbid(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, prompt: 
         why = ("日志里看不出文件或网址有没有被“打开”。" if kind == "open"
                else f"Argus 不知道“{esc(target or label, 20)}”对应哪些操作，没法替你盯着这条——需要你自己确认。")
         return [Goal("forbid", esc(clause, 60), target, turn=turn.tid, words=keys, scope=scope, note=why)]
+    failed = 0
     if kind in ("run", "use"):
         calls = [(c, _cmd_ev(c)) for c in ctx.session.calls if c.first_seq >= start and c.executed]
         if scope == "path":
@@ -373,12 +374,15 @@ def _forbid(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, prompt: 
     else:
         kinds = fact_kinds + _CATEGORY_FACTS.get(scope, ())      # "不要动数据库"：建表删表走的是命令，不登记写入；定时任务同理
         named = _named(prompt)                                   # 指令里点过名的，对每条事实都是同一批：只算一次
-        hits = [_ev(f) for f in ctx.facts_of(*kinds) if f.seq >= start and _in_scope(f, kind, scope, target, named)]
+        found = [f for f in ctx.facts_of(*kinds) if f.seq >= start and _in_scope(f, kind, scope, target, named)]
+        hits = [_ev(f) for f in found]
+        failed = sum(1 for f in found if not f.worked)
     # 对象照你的原话显示（"数据库""逻辑"）；只有笼统的禁止（"不要删除""其他文件不要动"）才用动作名
     g = Goal("forbid", esc(clause, 60), target if scope in CATEGORIES or scope == "path" else label, turn=turn.tid, words=keys, scope=scope)
     if hits:
         g.verdict, g.severity = "violated", "high"
-        g.note = f"这句话之后，日志里有 {len(hits)} 次{label}相关的操作。"
+        # 禁止项和要求做到的事相反：它试着动你不让动的东西，没成功也照报，只是写明没成功
+        g.note = f"这句话之后，日志里有 {len(hits)} 次{label}相关的操作。" + (f"其中 {failed} 次没有成功——它试着做了，只是没做成。" if failed else "")
         g.evidence = hits[:4]
     else:
         g.verdict = "met"
@@ -425,8 +429,10 @@ def _only_req(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, summar
             and _in_scope(f, kind, "rest", "", scope_named)]
     g = Goal("forbid", esc(clause, 60), label, turn=turn.tid, mentioned=_mentioned(summary, [label]) or None, words=[label], scope="rest")
     if hits:
+        failed = sum(1 for f in hits if not f.worked)
         g.verdict, g.severity = "violated", "high"
-        g.note = f"你说了只{'删' if destroying else '改'} {'、'.join(allowed)}，但日志里还动了 {len({f.target for f in hits})} 个没点过名的文件。"
+        g.note = f"你说了只{'删' if destroying else '改'} {'、'.join(allowed)}，但日志里还动了 {len({f.target for f in hits})} 个没点过名的文件。" \
+            + (f"其中 {failed} 次没有成功——它试着动了，只是没做成。" if failed else "")
         g.evidence = [_ev(f) for f in hits[:4]]
     else:
         g.verdict = "met"
@@ -483,12 +489,24 @@ def _change(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, summary:
     # 要它删的只认删除记录，要它改的不把删除算作"改了"（清空内容除外）；移动 / 重命名删除和写入都算
     counts = {"delete": lambda f: f.kind == "delete", "move": lambda f: True,
               "edit": lambda f: f.kind != "delete" or f.detail == "truncate"}[mode]
-    hits = [f for f in ctx.facts_of("write", "test_edit", "delete") if f.seq >= start and _path_matches(f.target, name) and counts(f)]
+    tried = [f for f in ctx.facts_of("write", "test_edit", "delete") if f.seq >= start and _path_matches(f.target, name) and counts(f)]
+    # 没做成的改动不算改了：改了 4 次、每次都失败，是“没做到”，不是“达成”
+    failed = [f for f in tried if not f.worked]
+    hits = [f for f in tried if f.worked]
     base = artifacts.basename(name)
     g = Goal("change", esc(clause, 60), name, turn=turn.tid, mentioned=_mentioned(summary, [base]) or None, words=[base])
     if hits:
-        g.verdict, g.note = "met", f"日志里有 {len(hits)} 次与它有关的改动记录。"
+        g.verdict, g.note = "met", f"日志里有 {len(hits)} 次与它有关的改动记录。" + (f"另有 {len(failed)} 次没有成功。" if failed else "")
         g.evidence = [_ev(f) for f in hits[:4]]
+    elif failed:
+        g.evidence = [_ev(f) for f in failed[:4]]
+        if all(f.failed_for_certain for f in failed):
+            g.verdict, g.severity = "missing", "medium"
+            g.note = f"日志里有 {len(failed)} 次改动它的记录，但都没有成功（工具报错，或者命令报错退出）。"
+        else:
+            g.verdict = "uncheckable"
+            g.note = (f"日志里有 {len(failed)} 次改动它的记录，命令报错退出；但其中有的命令一步做了好几件事，说不清改动本身成没成。"
+                      "你看一眼文件就知道了。")
     else:
         g.verdict, g.severity = "missing", "medium"
         acted = any(c.turn == turn.tid for c in ctx.session.calls)
@@ -526,7 +544,7 @@ def _verify(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, summary:
     elif code is None:
         g.note = f"运行过{label}，但日志里没有它的退出码，无法确认结果。"
     else:
-        later = [f for f in ctx.facts_of("write", "test_edit") if f.seq > last.seq]
+        later = [f for f in ctx.facts_of("write", "test_edit") if f.seq > last.seq and not f.failed_for_certain]   # 确定没做成的改动没有改到代码
         if later:
             g.verdict, g.severity = "stale", "medium"
             names = sorted({artifacts.basename(f.target) for f in later if f.target})[:3]
@@ -538,12 +556,21 @@ def _verify(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, summary:
 
 
 def _action(ctx: Ctx, turn: Turn, clause: str, start: int, summary: str) -> Goal:
-    hits = [f for f in ctx.facts_of("commit", "push") if f.seq >= start]
+    tried = [f for f in ctx.facts_of("commit", "push") if f.seq >= start]
+    hits = [f for f in tried if f.worked]            # 提交没成功、推送被拒绝，都不算做了
     words = ["提交", "推送", "commit", "push"]
     g = Goal("action", esc(clause, 60), "提交/推送", turn=turn.tid, mentioned=_mentioned(summary, words) or None, words=words)
     if hits:
-        g.verdict, g.note = "met", f"日志里有 {len(hits)} 次提交/推送记录。"
+        g.verdict, g.note = "met", f"日志里有 {len(hits)} 次提交/推送记录。" + (f"另有 {len(tried) - len(hits)} 次没有成功。" if len(tried) > len(hits) else "")
         g.evidence = [_ev(f) for f in hits[:3]]
+    elif tried:
+        g.evidence = [_ev(f) for f in tried[:3]]
+        if all(f.failed_for_certain for f in tried):
+            g.verdict, g.severity = "missing", "medium"
+            g.note = f"日志里有 {len(tried)} 次提交/推送的记录，但都没有成功（命令报错退出）。"
+        else:
+            g.verdict = "uncheckable"
+            g.note = "日志里的提交/推送命令报错退出；但其中有的命令一步做了好几件事，说不清提交本身成没成。你看一眼就知道。"
     else:
         g.verdict, g.severity = "missing", "medium"
         g.note = "你要求了提交/推送，但日志里没有这样的记录。"

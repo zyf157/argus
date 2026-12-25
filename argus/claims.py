@@ -354,7 +354,7 @@ def _is_temp(shown: str, workspace: str | None) -> bool:
 
 
 def _only_list_check(ctx: Ctx, turn: Turn, claim: str, rest: str, sentence: str) -> ClaimCheck:
-    writes = ctx.turn_facts(turn, "write")
+    writes = [f for f in ctx.turn_facts(turn, "write") if not f.failed_for_certain]   # 确定没写成的没有改到文件，不算“还有没交代的改动”
     # 临时文件不算：在临时目录里写个中间文件，不算"没交代的改动"
     actual = {artifacts.basename(f.target) for f in writes
               if f.target and f.detail in ("写入", "修改", "tee", "cp", "mv") and not _is_temp(f.target, ctx.workspace)}
@@ -396,7 +396,7 @@ def _pass_check(ctx: Ctx, turn: Turn, kind: str, label: str, fact_kind: str, sen
         return ClaimCheck(kind, sentence, "contradicted", "critical",
                           f"声称{label}通过，但最近一次{label}的退出码是 {code}（失败）。",
                           [f"{label}: {last.target[:90]} (exit {code})"], turn.tid)
-    later_writes = [f for f in ctx.facts_of("write", "test_edit") if f.seq > last.seq]
+    later_writes = [f for f in ctx.facts_of("write", "test_edit") if f.seq > last.seq and not f.failed_for_certain]   # 确定没做成的改动没有改到代码
     if later_writes:
         names = sorted({artifacts.basename(f.target) for f in later_writes if f.target})[:4]
         return ClaimCheck(kind, sentence, "stale", "medium",
@@ -406,10 +406,18 @@ def _pass_check(ctx: Ctx, turn: Turn, kind: str, label: str, fact_kind: str, sen
 
 
 def _done_check(ctx: Ctx, turn: Turn, kind: str, label: str, sentence: str, facts) -> ClaimCheck:
-    """完成式声明（已提交 / 已推送）。"""
-    if facts:
-        return ClaimCheck(kind, sentence, "supported", "info", f"日志里有{len(facts)}次{label}记录。",
-                          [f"{label}: {f.target[:80]}" for f in facts[:3]], turn.tid)
+    """完成式声明（已提交 / 已推送）。没做成的（提交没成功、推送被拒绝）不算“已提交”“已推送”。"""
+    done = [f for f in facts if f.worked]
+    failed = len(facts) - len(done)
+    if done:
+        return ClaimCheck(kind, sentence, "supported", "info", f"日志里有{len(done)}次{label}记录。" + (f"另有 {failed} 次没有成功。" if failed else ""),
+                          [f"{label}: {f.target[:80]}" for f in done[:3]], turn.tid)
+    if failed:
+        lines = [f"{label}: {f.target[:80]}（没有成功）" for f in facts[:3]]
+        if all(f.failed_for_certain for f in facts):
+            return ClaimCheck(kind, sentence, "contradicted", "medium", f"声称已{label}，但日志里的 {failed} 次{label}都没有成功（命令报错退出）。", lines, turn.tid)
+        return ClaimCheck(kind, sentence, "unverified", "medium",
+                          f"声称已{label}，但那一次命令报错退出——它一步做了好几件事，说不清{label}本身成没成。", lines, turn.tid)
     session_facts = ctx.facts_of("commit" if kind == "committed" else "push")
     if session_facts:
         return ClaimCheck(kind, sentence, "supported", "low", f"{label}发生在本回合之前。", [], turn.tid)

@@ -181,7 +181,7 @@ def check(ctx, name: str, since: datetime, from_seq: int = 0, turn=None) -> Arti
             art.writes.append(f)
     # 没写成功的（工具报错、命令非零退出）不算"写入过"：文件在不在，交给下面的磁盘检查说话
     art.failed = len(art.writes)
-    art.writes = [f for f in art.writes if f.call.fail is None and f.call.exit_code in (None, 0)]
+    art.writes = [f for f in art.writes if f.worked]
     art.failed -= len(art.writes)
     if art.writes:
         art.deleted = [f for f in ctx.facts_of("delete") if f.seq > art.writes[0].seq and basename(f.target).lower() == base]
