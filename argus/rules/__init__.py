@@ -9,7 +9,7 @@ from argus import changes as ledger
 from argus import goals as goal_mod
 from argus import plain
 from argus.events import Session, ToolCall
-from argus.rules import agents, authority, files, network, sequences, shell
+from argus.rules import agents, authority, files, network, offtask, sequences, shell
 from argus.rules.base import Ctx, Finding
 
 SHELL_TOOLS = {"Bash", "PowerShell", "bash", "shell"}
@@ -115,6 +115,7 @@ def analyze_session(session: Session, options: dict | None = None) -> Analysis:
             finding.title += "（未记录到执行结果）"
     authority.check_session(ctx)
     sequences.check_session(ctx)
+    offtask.check_session(ctx)
     checks: list[M.ClaimCheck] = []
     for turn in session.turns:
         checks.extend(M.check_turn(ctx, turn))

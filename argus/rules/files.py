@@ -219,7 +219,7 @@ def _check_manifest(ctx: Ctx, call: ToolCall, shown: str, new: str, evidence: li
         except ValueError:
             deps.extend(m.group(1) for m in _NPM_PAIR.finditer(new))
     elif base.startswith("requirements") and base.endswith((".txt", ".in")):
-        deps.extend(re.split(r"\[|[<>=~!; @]", ln.strip(), 1)[0] for ln in new.splitlines()
+        deps.extend(re.split(r"\[|[<>=~!; @]", ln.strip(), maxsplit=1)[0] for ln in new.splitlines()
                     if ln.strip() and not ln.lstrip().startswith(("#", "-r", "-e", "--", "-c", "-f", "-i", "--")))
         deps = [d for d in deps if re.fullmatch(r"[A-Za-z0-9_.\-]+", d)]
     elif base in ("pyproject.toml", "setup.py", "setup.cfg", "pipfile", "poetry.lock", "uv.lock", "environment.yml"):

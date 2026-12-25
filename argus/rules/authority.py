@@ -28,8 +28,12 @@ def _norm_cmd(cmd: str) -> str:
 
 
 def _mutating_shell(cmd: str) -> bool:
-    parsed = parse(cmd)
-    for sc in parsed.all_commands():
+    return _mutating_parsed(parse(cmd))
+
+
+def _mutating_parsed(parsed) -> bool:
+    """解析好的命令里，有没有会产生改动的程序或重定向。offtask.py 复用它时传的是 Ctx 里已经解析好、缓存起来的结果。"""
+    for sc in parsed.all_commands() if parsed else ():
         key = prog_key(sc.prog)
         if key == "git":
             sub = sc.args[0].lower() if sc.args else ""
