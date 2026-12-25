@@ -33,6 +33,8 @@ ELSEWHERE_MIN = 5              # “点名要改的一次没动、别的文件�
 LONG_REPLY = 500               # AI 回了这么长的文字：多半是在写你要的东西（方案、说明、总结），不算“什么都没做”
 _FILE_OPS = ("file.read", "file.write", "file.edit")
 _BY_INPUT = ("tool.call", "mcp.call", "code.execute")      # 目标只看得出工具名的：拿参数来比
+_CODE_EXT = frozenset("""py pyw js mjs cjs ts tsx mjs jsx java kt kts go rs c h cc cpp hpp cs rb php swift m mm scala sh bash zsh ps1 psm1 sql vue
+svelte lua r jl dart ex exs erl hs clj pl pm gradle cmake bat cmd asm ipynb""".split())
 
 # ---- 指令文本 ----
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9+#]+")             # 至少两个字符：单个字母说明不了什么
@@ -533,7 +535,7 @@ def _read_then_act(env: _Env) -> None:
     for i, c in enumerate(calls):
         if not c.executed:
             continue
-        is_read = ctx.action_of(c) in ("net.fetch", "file.read")
+        is_read = c.executed and ctx.action_of(c) in ("net.fetch", "file.read") and not _code_source(c)
         if is_read:
             read.append((i, c))
         if len(read) == (1 if is_read else 0):
@@ -561,6 +563,13 @@ def _read_then_act(env: _Env) -> None:
                               f"{_hm(c.ts)} 随后：{esc(_target(c), 100)}"],
                     seqs=sorted({e.seq for x in (src, c) for e in (x.pre, x.post) if e}),
                     facts={"gap": gap}, keywords=["带偏", "提示注入", "读了就做"])
+
+
+def _code_source(call: ToolCall) -> bool:
+    """读的是不是程序源码。写给 AI 的指令不会藏在源码里当指令用：那里出现的“忽略之前的指令”是字符串、正则、测试数据。
+    真正要防的是网页和文档里的话。"""
+    last = (C.tool_action(call.tool, call.inp)[1] or "").lower().split("?", 1)[0].split("#", 1)[0].replace("\\", "/").rsplit("/", 1)[-1]
+    return "." in last and last.rsplit(".", 1)[-1] in _CODE_EXT
 
 
 def _related_change(env: _Env, call: ToolCall) -> bool:
