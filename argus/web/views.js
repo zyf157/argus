@@ -61,6 +61,10 @@
     if ((s.alerts || []).length) parts.push(alertsCard(s.alerts));
     parts.push(tabsBar(s));
     parts.push(h("div", { id: "tabcontent", class: "tabpanel", role: "tabpanel", tabindex: "0" }));
+    // 一句话总结放在整页的最底下：结论已经足够醒目了，它只是给“复制去别处用”的人准备的。
+    // 后端把它放在响应顶层；放在 s.session 里也能认出来（老版本兼容）
+    const oneLine = s.summary_line !== undefined ? s.summary_line : info.summary_line;
+    if (oneLine) parts.push(onelineCard(oneLine));
     // replaceChildren 不像 append 那样跳过 null：不过滤的话页面上会出现一个 "null"
     content.replaceChildren.apply(content, parts.filter(Boolean));
     A.renderTab();
@@ -87,11 +91,12 @@
       : (info.imported ? "本会话来自 " + name + " 自己留在本机的会话记录，由 Argus 事后读取——不是独立采集的。工具名、参数、结果是宿主记的；权限确认过程不可见，所以这里不会出现“未经确认”的断言。"
         : "前 " + info.history_turns + " 个回合是接入 Argus 之前的历史：来自 " + name + " 自己留在本机的会话记录，" + tail + "之后的回合由 hook 独立采集。") });
   }
-  // 这个对话里发过的提醒：最新的两条展开，更早的收起来，不把下面的内容挤下去
+  // 这个对话里发过的提醒：只列还没处理的（后端已过滤），最新的两条展开，更早的收起来，不把下面的内容挤下去。
+  // 全部消除之后整个卡片自然消失（外层按 alerts.length 决定要不要渲染）
   function alertsCard(alerts) {
     const newest = alerts.slice().reverse();
     const box = h("section", { class: "card", "aria-label": "Argus 发过的提醒" });
-    box.appendChild(h("h2", { text: "Argus 发过的提醒" }), hint("AI 每做完一轮，发现有需要你看的问题时，Argus 发过这些提醒（新的在前）。"));
+    box.appendChild(h("h2", { text: "Argus 发过的提醒" }), hint("AI 每做完一轮，发现有需要你看的问题时，Argus 发过这些提醒（新的在前）。处理完点“消除”。"));
     newest.slice(0, 2).forEach(function (a) { box.appendChild(alertNode(a)); });
     if (newest.length > 2) {
       const more = h("details", { class: "group-box" }, h("summary", {}, "更早的 " + (newest.length - 2) + " 条提醒"));
@@ -101,10 +106,21 @@
     return box;
   }
   function alertNode(a) {
-    return h("div", { class: "alert" },
+    const main = h("div", { class: "alert-main" },
       h("div", { class: "top" }, h("span", { class: "dot-inline " + (a.severity || "info"), "aria-hidden": "true" }),
         h("span", { class: "hl", text: a.headline || "本回合有需要你看的地方" }), h("span", { class: "when", text: A.stamp(a.ts) })),
       h("ul", { class: "ev" }, (a.items || []).slice(0, 4).map(function (line) { return h("li", {}, priv(A.rich(line))); })));
+    const row = h("div", { class: "alert" }, main);
+    if (a.id) row.appendChild(h("div", { class: "alert-side" },   // 旧版后端的提醒没有 id：那时只展示，不给消除按钮
+      A.iconBtn("check", "消除", function () { A.dismissAlert(a.id, a.session); }, "消除这条提醒")));
+    return row;
+  }
+  // 一句话总结：安静的卡片，复制按钮在右侧
+  function onelineCard(text) {
+    return h("section", { class: "card oneline", "aria-label": "一句话总结" },
+      h("h2", { text: "一句话总结" }),
+      h("p", { class: "line" }, priv(A.rich(text))),
+      A.iconBtn("copy", "复制一句话总结", function () { A.copyText(text, "已复制一句话总结"); }, "复制到剪贴板"));
   }
   function kpi(n, label, level, tab) {
     const cls = "kpi" + (level ? " " + level : "");
@@ -122,14 +138,11 @@
     meta.push((info.turns || 0) + " 轮对话 · " + (st.calls || 0) + " 步操作");
     const card = h("section", { class: "card", "aria-label": "对话概况" });
     const sub = [meta.join(" · "), origin, info.is_subagent ? plain() ? "帮手会话（主对话里的 AI 派出来干活的）" : "子代理会话" : ""].filter(Boolean).join(" · ");
-    const more = btn(state.showHead ? "收起详情" : "详情", function () { state.showHead = !state.showHead; rerender(); },
-      "small", "这个对话的完整信息：来源、权限、用过的工具、各项次数");
-    more.setAttribute("aria-expanded", state.showHead ? "true" : "false");
     card.appendChild(h("div", { class: "head" },
       h("div", { class: "main" },
         h("h2", { class: "s-title private" + (info.title_source === "prompt" ? " derived" : ""), title: info.title }, info.title || "会话概览"),
         h("div", { class: "sub" }, sub, info.id ? h("span", { class: "mono", text: " · " + info.id }) : null)),
-      h("div", { class: "more" }, more)));
+      headActions(info, s.summary_line !== undefined ? s.summary_line : info.summary_line)));
     if (!plain()) card.appendChild(kpiRow(s));       // 简明模式里这一排放进结论卡，标题卡只留标题，省出高度
     if (state.showHead) {
       // 报告头里除"名称"以外的行（名称已经作为标题显示）
@@ -143,6 +156,23 @@
         kpi(st.installs || 0, "安装依赖", ""), kpi(st.fetches || 0, "联网", ""), kpi(st.pushes || 0, "推送", ""), kpi(st.sends || 0, "向外发送数据", "")));
     }
     return card;
+  }
+  // 页头右侧的操作组：导出审计报告（下拉）、复制一句话总结、详情。放这里是因为“看完之后拿走”的动作都发生在这一页
+  function headActions(info, oneLine) {
+    const wrap = h("div", { class: "head-actions" });
+    const menu = A.exportMenu();
+    const exportBtn = h("button", { type: "button", class: "btn primary", "aria-haspopup": "true", "aria-expanded": "false",
+      title: "导出这份对话的审计报告：Markdown、纯文本、JSON，或打印成 PDF" },
+      A.icon("download", 15), "导出审计报告", A.icon("chevron-down", 13));
+    exportBtn.addEventListener("click", function () { A.popupLayer(menu, exportBtn); });
+    wrap.appendChild(h("div", { class: "anchor" }, exportBtn, menu));
+    if (oneLine) wrap.appendChild(h("button", { type: "button", class: "btn", title: "复制页面最底下那句“一句话总结”",
+      onclick: function () { A.copyText(oneLine, "已复制一句话总结"); } }, A.icon("copy", 14), "复制一句话总结"));
+    const more = btn(state.showHead ? "收起详情" : "详情", function () { state.showHead = !state.showHead; rerender(); },
+      "small", "这个对话的完整信息：来源、权限、用过的工具、各项次数");
+    more.setAttribute("aria-expanded", state.showHead ? "true" : "false");
+    wrap.appendChild(more);
+    return wrap;
   }
   // 一排可以点的摘要块：点哪一块就跳到哪一页
   function kpiRow(s) {

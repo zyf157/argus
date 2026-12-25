@@ -1,6 +1,7 @@
-/* Argus 仪表盘 —— 核心：状态、轮询、路由、键盘、设置、弹层、误报标记。各标签页的渲染在 views.js。
+/* Argus 仪表盘 —— 核心：状态、轮询、路由、键盘、设置、弹层、误报标记、提醒中心、导出、设置菜单。
+   各标签页的渲染在 views.js。
    无依赖、无构建；所有动态文本都通过 textContent / 文本节点写入（不拼 HTML）。
-   页面的安全策略不允许内联脚本和内联样式：样式一律用类名。 */
+   页面的安全策略不允许内联脚本和内联样式：样式一律用类名，图标用 createElementNS 画的 SVG。 */
 (function () {
   "use strict";
 
@@ -19,6 +20,8 @@
   const TABS = ["goals", "claims", "findings", "changes", "timeline", "turns", "live", "coverage"];
   const TAB_NAME = { goals: "目标对照", claims: "自述核对", findings: "风险发现", changes: "改动清单",
     timeline: "时间线", turns: "回合", live: "实时事件", coverage: "覆盖对账" };
+  // 提醒等级：后端存的值 → 界面文案（“显示与设置”菜单里的下拉）
+  const ALERT_SEVERITY = [["low", "低"], ["medium", "中"], ["high", "高"], ["critical", "严重"]];
   const POLL_MS = 2000;         // 有动静时每 2 秒问一次
   const IDLE_POLL_MS = 5000;    // 连着几次都没变化：放宽到 5 秒（新数据最多晚几秒出现，机器上少跑一堆请求）
   const IDLE_AFTER = 3;
@@ -39,7 +42,7 @@
   // pending：地址栏里带的会话和标签页（#/s=…&t=…），第一次加载完再照它打开
   const state = { overview: null, sigs: null, sid: null, session: null, sessionSig: null, tab: "findings", tabAuto: true, pending: null,
     lastSeq: null, live: true, events: [], gen: 0, ticking: false, idle: 0, checkedAt: 0, error: "", token: "",
-    open: {}, q: "", showHead: false, filters: { attention: false, goals: false, claims: false, marks: false, subagents: false, host: "" },
+    open: {}, q: "", showHead: false, showDismissed: false, filters: { attention: false, goals: false, claims: false, marks: false, subagents: false, host: "" },
     filter: { min: 4, q: "", onlyRisk: true, failed: false, turn: null, turnTid: null, call: null, cat: "", unmentioned: false, sort: "sev", tlq: "" },
     changeFilter: "", guideDismissed: settings.guideSeen, resetScroll: true };
 
@@ -104,6 +107,87 @@
   function sevChip(sev, n) { return n ? h("span", { class: tabClass(sev), text: sevLabel(sev) + (mode() === "plain" ? " " : "") + n }) : null; }
   function modeChips(modes) { return (modes || []).map(function (m) { return h("span", { class: "chip mode", text: m }); }); }
 
+  // ---------- 图标：一套 24×24 的线性图标，currentColor 随文字变色 ----------
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const ICONS = {
+    bell: ["M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9", "M10.3 21a1.94 1.94 0 0 0 3.4 0"],
+    "bell-off": ["M13.73 21a2 2 0 0 1-3.46 0", "M18.63 13A17.89 17.89 0 0 1 18 8", "M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14",
+      "M18 8a6 6 0 0 0-9.33-5", "m2 2 20 20"],
+    download: ["M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4", "m7 10 5 5 5-5", "M12 15V3"],
+    file: ["M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z", "M14 2v6h6"],
+    braces: ["M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1",
+      "M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"],
+    table: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M12 3v18", "M3 9h18", "M3 15h18"],
+    printer: ["M6 9V3h12v6", "M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2", "M6 14h12v7H6z"],
+    copy: ["M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2z", "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"],
+    check: ["M20 6 9 17l-5-5"],
+    x: ["M18 6 6 18", "m6 6 12 12"],
+    "chevron-down": ["m6 9 6 6 6-6"],
+    search: ["M11 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16z", "m21 21-4.35-4.35"],
+    book: ["M4 19.5A2.5 2.5 0 0 1 6.5 17H20", "M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"],
+    "eye-off": ["M9.88 9.88a3 3 0 1 0 4.24 4.24", "M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68",
+      "M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61", "m2 2 20 20"],
+    sun: ["M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M12 2v2", "M12 20v2", "m4.93 4.93 1.41 1.41", "m17.66 17.66 1.41 1.41",
+      "M2 12h2", "M20 12h2", "m6.34 17.66-1.41 1.41", "m19.07 4.93-1.41 1.41"],
+    moon: ["M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"],
+    monitor: ["M3 4h18a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z", "M8 21h8", "M12 17v4"],
+    sliders: ["M21 4h-7", "M10 4H3", "M21 12h-9", "M8 12H3", "M21 20h-5", "M12 20H3", "M14 2v4", "M8 10v4", "M16 18v4"],
+    help: ["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z", "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3", "M12 17h.01"],
+    menu: ["M4 6h16", "M4 12h16", "M4 18h16"],
+    "arrow-right": ["M5 12h14", "m12 5 7 7-7 7"],
+    restore: ["M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8", "M3 3v5h5"],
+    info: ["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z", "M12 16v-4", "M12 8h.01"],
+    warn: ["m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3", "M12 9v4", "M12 17h.01"],
+    inbox: ["M22 12h-6l-2 3h-4l-2-3H2", "M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"]
+  };
+  function icon(name, size) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", size || 16);
+    svg.setAttribute("height", size || 16);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.75");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("ic");
+    (ICONS[name] || []).forEach(function (d) {
+      const p = document.createElementNS(SVG_NS, "path");
+      p.setAttribute("d", d);
+      svg.appendChild(p);
+    });
+    return svg;
+  }
+  // 品牌标记：一只向内看的“眼睛”（外圈描边 + 实心圆心）
+  function brandMark(size) {
+    const svg = icon("info", size);
+    svg.replaceChildren();
+    const outer = document.createElementNS(SVG_NS, "circle");
+    outer.setAttribute("cx", "12"); outer.setAttribute("cy", "12"); outer.setAttribute("r", "9.25");
+    const inner = document.createElementNS(SVG_NS, "circle");
+    inner.setAttribute("cx", "12"); inner.setAttribute("cy", "12"); inner.setAttribute("r", "3.6");
+    inner.setAttribute("fill", "currentColor"); inner.setAttribute("stroke", "none");
+    svg.appendChild(outer); svg.appendChild(inner);
+    return svg;
+  }
+  function iconBtn(name, label, onclick, title) {
+    return h("button", { type: "button", class: "icon-btn tiny", "aria-label": label, title: title || label, onclick: onclick }, icon(name, 15));
+  }
+
+  // ---------- 提示（toast）：写操作的结果、可撤销的确认，3 秒自动消失 ----------
+  let toastEl = null, toastTimer = null;
+  function toast(text, action) {
+    if (toastEl) toastEl.remove();
+    clearTimeout(toastTimer);
+    toastEl = h("div", { class: "toast", role: "status" },
+      h("span", {}, rich(text)),
+      action ? h("button", { type: "button", class: "toast-act", onclick: function () { hideToast(); action.fn(); } }, action.label) : null);
+    document.body.appendChild(toastEl);
+    toastTimer = setTimeout(hideToast, 3200);
+  }
+  function hideToast() { clearTimeout(toastTimer); if (toastEl) { toastEl.remove(); toastEl = null; } }
+
   // ---------- 术语：正文里出现的术语加虚线下划线 ----------
   let termRE = null;
   const termOf = {};
@@ -138,11 +222,11 @@
   }
   document.addEventListener("click", function (event) {
     const el = event.target.closest ? event.target.closest(".term") : null;
-    if (el) openGlossary(el.dataset.term);
+    if (el) openGlossary(el.dataset.term, el);
   });
   document.addEventListener("keydown", function (event) {
     const el = event.target;
-    if ((event.key === "Enter" || event.key === " ") && el && el.classList && el.classList.contains("term")) { event.preventDefault(); openGlossary(el.dataset.term); }
+    if ((event.key === "Enter" || event.key === " ") && el && el.classList && el.classList.contains("term")) { event.preventDefault(); openGlossary(el.dataset.term, el); }
   });
 
   // ---------- 取数 ----------
@@ -166,6 +250,13 @@
     overviewTag = res.headers.get("ETag");
     return res.json();
   }
+  // 写接口的公共部分：JSON、带令牌；失败时把后端给的中文原因抛出来
+  async function postJSON(url, body) {
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const data = await res.json().catch(function () { return {}; });
+    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    return data;
+  }
   function loadText() {
     return getJSON("/api/plain").then(function (data) {
       Object.keys(T).forEach(function (key) { if (data[key] !== undefined) T[key] = data[key]; });
@@ -175,10 +266,7 @@
   }
   // 误报标记：记下来之后马上拉一次数据，界面反映的就是标记之后的
   async function mark(sid, sig, verdict, note, title) {
-    const res = await fetch("/api/marks", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: state.token, session: sid, sig: sig, verdict: verdict, note: note || "", title: title || "" }) });
-    const data = await res.json().catch(function () { return {}; });
-    if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+    await postJSON("/api/marks", { token: state.token, session: sid, sig: sig, verdict: verdict, note: note || "", title: title || "" });
     // 正在轮询的话先等它结束：那一次拿到的可能是标记之前的数据。然后再拉一次，这次一定是标记之后的
     for (let i = 0; i < 50 && state.ticking; i++) await new Promise(function (resolve) { setTimeout(resolve, 100); });
     await tick();
@@ -197,10 +285,11 @@
       : forks ? (v.forks || []).slice(0, 3).join("；") + "。这是 0.5.0 之前写入方的缺陷（上一条记录特别大时找不到链尾），不是篡改：每条记录都在、各自完好。"
       : "账本里每一行都带着上一行的指纹，全部对得上（共 " + v.count + " 条，链头 #" + v.head_seq + "）";
     document.getElementById("datadir").textContent = ov.data_dir || "";
-    const alerts = ov.alerts || [];
+    // 角标是“未处理”的条数：后端给了 alerts_open 就用它（可能比列表长），旧版后端退回到列表长度
+    const open = typeof ov.alerts_open === "number" ? ov.alerts_open : (ov.alerts || []).length;
     const n = document.getElementById("bell-n");
-    n.textContent = alerts.length > 99 ? "99+" : String(alerts.length);
-    n.hidden = !alerts.length;
+    n.textContent = open > 99 ? "99+" : String(open);
+    n.hidden = !open;
     if (ov.token) state.token = ov.token;
   }
   function renderStatusError(err) {
@@ -385,6 +474,7 @@
   }
   function emptyState() {
     return h("div", { class: "empty" },
+      h("div", { class: "glyph", "aria-hidden": "true" }, icon("inbox", 36)),
       h("h2", { text: ovSessions() ? (mode() === "plain" ? "在左边选一个对话" : "选择左侧的会话") : "还没有任何记录" }),
       ovSessions() ? h("p", { class: "muted", text: mode() === "plain" ? "选好之后，最上面会先告诉你结论：有没有需要你马上确认的事。" : "点一个会话查看它的审计结果。" })
         : [h("p", { text: "Argus 在 AI 工具（ZCode / Claude Code / WorkBuddy / Codex / Copilot 等）每做一步时记一笔，不靠 AI 自己汇报；没有接入的工具（如千问办公）则读它自己的本地会话记录。接入方法：" }),
@@ -392,44 +482,12 @@
           h("p", { class: "muted" }, "想先看看效果？运行 ", h("code", { text: "python -m argus demo --dashboard" }), " 回放一段演示会话。")]);
   }
   function ovSessions() { return state.overview ? state.overview.sessions.length : 0; }
-  function setExport(sid) {
-    for (const id of ["export-md", "export-json"]) {
-      const el = document.getElementById(id);
-      el.setAttribute("aria-disabled", sid ? "false" : "true");
-      if (sid) el.setAttribute("href", "/api/export?id=" + encodeURIComponent(sid) + "&format=" + (id === "export-md" ? "md" : "json"));
-    }
-  }
-  // 总结词：当前对话（没有选对话时是全部对话的总览）的审计材料，整理成一段话（见 brief.py），复制下来粘贴给任意一个 AI，
-  // 让它从规则照顾不到的地方再看一遍。Argus 自己不调用任何模型：发不发、发给谁，由用户决定
-  async function copyBrief() {
-    const btn = document.getElementById("copy-brief");
-    const url = "/api/export?format=prompt" + (state.sid ? "&id=" + encodeURIComponent(state.sid) : "");
-    btn.disabled = true;
-    try {
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const text = await res.text();
-      if (!navigator.clipboard || !window.isSecureContext) throw new Error("这个页面写不了剪贴板");
-      await navigator.clipboard.writeText(text);
-      flash(btn, "已复制，粘贴给 AI 就行");
-    } catch (err) {
-      location.href = url;       // 复制不了（浏览器不让写剪贴板、窗口没有焦点）：退回到下载，用户打开文件自己复制
-    } finally {
-      btn.disabled = false;
-    }
-  }
-  let flashTimer = null;
-  function flash(btn, text) {     // 按钮上的字换一下，过一会儿换回来
-    clearTimeout(flashTimer);
-    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
-    btn.textContent = text;
-    flashTimer = setTimeout(function () { btn.textContent = btn.dataset.label; }, 2500);
-  }
 
   // ---------- 会话 ----------
   // 列表里的一行就是这个会话的"指纹"：回合数、调用数、结论计数、末尾时间……任何一项变了它就变
   function sig(row) { return row ? JSON.stringify(row) : ""; }
-  // 看过的会话留在手里（最近 12 个）：切回来时只要它那一行没变，直接用，不用再请求
+  // 看过的会话留在手里（最近 12 个）：切回来时只要它那一行没变，直接用，不用再请求。
+  // 提醒的状态不在行指纹里（行没变提醒也可能被消除掉了），所以提醒一变就要把对应的缓存作废（见 invalidateSession）
   const seen = [];
   const SEEN_MAX = 12;
   function rowSig(ov, sid) {
@@ -445,14 +503,17 @@
     content.scrollTop = state.resetScroll ? 0 : top;
     state.resetScroll = false;
     document.title = (settings.privacy || !s.session.title ? "" : s.session.title + " · ") + "Argus";
-    setExport(s.session.id);
     writeHash();
   }
+  // 载入骨架：代替"正在载入…"，一眼看出页面的结构正在来
   function loadingState(title) {
-    return h("div", { class: "empty loading" }, h("h2", { text: "正在载入…" }), title ? h("p", { class: "muted", text: title }) : null);
+    return h("div", { class: "skeleton", role: "status", "aria-label": "正在载入" },
+      h("div", { class: "sk sk-title" }), h("div", { class: "sk sk-line" }), h("div", { class: "sk sk-line short" }),
+      h("div", { class: "sk sk-block" }), title ? h("p", { class: "sk-caption", text: title }) : null);
   }
   async function select(id) {
     if (!id) return;
+    closeDrawer();                                          // 窄屏抽屉里选了会话：自动收回去，把屏幕让给正文
     const changed = id !== state.sid;
     state.sid = id; state.session = null; state.sessionSig = null;
     if (changed) {
@@ -466,7 +527,7 @@
   }
   async function loadSession() {
     const content = document.getElementById("content");
-    if (!state.sid) { content.replaceChildren(emptyState()); setExport(null); return; }
+    if (!state.sid) { content.replaceChildren(emptyState()); return; }
     const id = state.sid;
     const signature = state.overview ? rowSig(state.overview, id) : null;
     const cached = signature === null ? null : seen.find(function (x) { return x.sid === id && x.sig === signature; });
@@ -482,6 +543,12 @@
       content.replaceChildren(h("div", { class: "card error", text: "加载失败：" + err.message }));
     }
   }
+  // 提醒的消除 / 恢复改了会话详情里的数据，但总览里那一行的指纹没变：不把缓存作废的话，界面就一直显示旧的提醒
+  function invalidateSession(sid) {
+    for (let i = seen.length - 1; i >= 0; i--) if (seen[i].sid === sid) seen.splice(i, 1);
+    if (state.sid === sid) loadSession();
+  }
+  function invalidateAllSessions() { seen.length = 0; if (state.sid) loadSession(); }
   // 焦点在搜索框这类控件上时，重画之后放回去：正在打字的时候轮询刷新了，也不会把焦点弄丢
   function focusName(el) { return el.tagName + "|" + (el.getAttribute("aria-label") || ""); }
   function renderTab() {
@@ -612,54 +679,271 @@
     if (state.session) showSession(state.session, state.sessionSig);
   }
 
-  // ---------- 弹层：提醒、术语表、帮助 ----------
+  // ---------- 弹层：提醒面板、菜单、术语表、帮助 ----------
+  // 弹层分两类：面板和菜单贴着按钮展开，点外面就关；术语表和帮助是全屏级的，带遮罩
   let backdrop = null;
+  let openLayer = null;      // 当前打开的弹层元素
+  let layerOwner = null;     // 打开它的按钮：关闭后把焦点还回去
+  function popupLayer(target, owner) {
+    const el = typeof target === "string" ? document.getElementById(target) : target;
+    const opening = el.hidden;
+    closeLayers();
+    if (!opening) return null;                             // 本来就开着：这次点击只负责关
+    el.hidden = false;
+    openLayer = el; layerOwner = owner || null;
+    if (owner) owner.setAttribute("aria-expanded", "true");
+    const focusable = el.querySelector("input, select, button, [tabindex]");
+    if (focusable) focusable.focus();
+    return el;
+  }
+  function modalLayer(target, owner) {
+    const el = popupLayer(target, owner);
+    if (!el) return;
+    backdrop = h("button", { type: "button", class: "backdrop", "aria-label": "关闭", onclick: closeLayers });
+    document.body.insertBefore(backdrop, el);
+  }
   function closeLayers() {
     if (backdrop) { backdrop.remove(); backdrop = null; }
     ["popover", "glossary", "helpbox"].forEach(function (id) { document.getElementById(id).hidden = true; });
-    document.querySelectorAll("[aria-expanded]").forEach(function (el) { el.setAttribute("aria-expanded", "false"); });
+    document.querySelectorAll(".menu").forEach(function (el) { el.hidden = true; });
+    // 焦点还在弹层里（比如按了 Esc）才把它还回去：点到外面关掉时，别把用户的焦点抢走
+    if (layerOwner && (document.activeElement === document.body || (openLayer && openLayer.contains(document.activeElement)))) layerOwner.focus();
+    if (layerOwner) layerOwner.setAttribute("aria-expanded", "false");
+    openLayer = null; layerOwner = null;
   }
-  function layer(id, owner) {
-    const el = document.getElementById(id);
-    const opening = el.hidden;
+  document.addEventListener("mousedown", function (event) {
+    if (!openLayer || backdrop) return;                    // 带遮罩的弹层由遮罩自己负责关闭
+    if (openLayer.contains(event.target)) return;
+    if (layerOwner && layerOwner.contains(event.target)) return;
     closeLayers();
-    if (!opening) return;
-    backdrop = h("button", { type: "button", class: "backdrop", "aria-label": "关闭", onclick: closeLayers });
-    document.body.insertBefore(backdrop, el);
-    el.hidden = false;
-    if (owner) owner.setAttribute("aria-expanded", "true");
-    const focusable = el.querySelector("input, button, [tabindex]");
-    if (focusable) focusable.focus();
+  });
+
+  // ---------- 导出 ----------
+  function exportHref(sid, format) { return "/api/export?id=" + encodeURIComponent(sid) + "&format=" + format; }
+  // 导出菜单的内容。顶栏和会话页各有一份：没选会话时，前四项不可用并说明原因；“全部会话一览”随时可用
+  function buildExportItems(box) {
+    const sid = state.sid;
+    box.appendChild(h("div", { class: "menu-title", text: "导出审计报告" }));
+    if (!sid) box.appendChild(h("p", { class: "menu-note", text: "先在左边选一个对话，才能导出它的审计报告。" }));
+    const rows = [
+      ["md", "file", "Markdown（.md）", "排版好的审计报告：结论、风险发现、改动清单都在里面"],
+      ["text", "file", "纯文本（.txt）", "同样内容的纯文本版"],
+      ["json", "braces", "数据（JSON）", "全部数据的机器可读格式"]];
+    rows.forEach(function (r) {
+      box.appendChild(sid
+        ? h("a", { class: "menu-item", role: "menuitem", href: exportHref(sid, r[0]), download: true, title: r[3] }, icon(r[1]), h("span", { class: "lbl" }, r[2]))
+        : h("span", { class: "menu-item disabled", role: "menuitem", "aria-disabled": "true", title: "先在左边选一个对话" }, icon(r[1]), h("span", { class: "lbl" }, r[2])));
+    });
+    box.appendChild(sid
+      ? h("button", { type: "button", class: "menu-item", role: "menuitem", title: "用浏览器的打印功能把这份报告存成 PDF（打印时只保留正文）",
+          onclick: function () { closeLayers(); window.print(); } }, icon("printer"), h("span", { class: "lbl" }, "打印 / 另存为 PDF"))
+      : h("span", { class: "menu-item disabled", role: "menuitem", "aria-disabled": "true", title: "先在左边选一个对话" }, icon("printer"), h("span", { class: "lbl" }, "打印 / 另存为 PDF")));
+    box.appendChild(h("div", { class: "menu-sep" }));
+    box.appendChild(h("a", { class: "menu-item", role: "menuitem", href: "/api/export?format=csv", download: true,
+      title: "所有对话的名称、时间、结论和各类数量，导出成表格（CSV）" }, icon("table"), h("span", { class: "lbl" }, "全部会话一览（Excel 表格 .csv）")));
   }
+  function renderExportMenu() { buildExportItems(document.getElementById("export-menu")); }
+  // 会话页页头用的另一份导出菜单：每次渲染现做一份，跟着当前会话走
+  function exportMenu() {
+    const el = h("div", { class: "menu", role: "menu", "aria-label": "导出审计报告", hidden: true });
+    buildExportItems(el);
+    return el;
+  }
+
+  // ---------- 提醒中心 ----------
+  function alertsOpenCount() {
+    const ov = state.overview || {};
+    return typeof ov.alerts_open === "number" ? ov.alerts_open : (ov.alerts || []).length;
+  }
+  function alertTitle(a) { return a.title || titleOf(a.session) || ""; }
+  // 提醒面板和“已处理”列表共用的行：主体可点（跳会话），悬停或聚焦时右侧出现消除 / 恢复的小按钮
+  function alertRow(a, opts) {
+    const title = alertTitle(a);
+    const row = h("div", { class: "alert-row" + (opts.restore ? " is-dismissed" : "") });
+    if (opts.jump) {
+      const go = function () { closeLayers(); select(a.session); };
+      row.setAttribute("role", "button");
+      row.tabIndex = 0;
+      row.addEventListener("click", go);
+      row.addEventListener("keydown", function (event) { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); go(); } });
+    }
+    row.appendChild(h("span", { class: "dot-inline " + (a.severity || "info"), "aria-hidden": "true" }));
+    const main = h("div", { class: "main" },
+      h("div", { class: "hl", text: a.headline || "本回合有需要你看的地方" }),
+      h("div", { class: "meta" }, rel(a.ts), title ? h("span", { class: "private", text: title }) : null));
+    const items = (a.items || []).slice(0, 3);
+    if (items.length) main.appendChild(h("ul", { class: "ev" }, items.map(function (line) { return h("li", {}, privLine(line)); })));
+    row.appendChild(main);
+    const acts = h("div", { class: "alert-acts" });
+    if (opts.dismiss && a.id) acts.appendChild(iconBtn("check", "消除", function (event) { event.stopPropagation(); dismissAlert(a.id, a.session); }, "消除这条提醒"));
+    if (opts.restore && a.id) acts.appendChild(iconBtn("restore", "恢复", function (event) { event.stopPropagation(); restoreAlert(a.id); }, "恢复成未处理"));
+    if (opts.jump) acts.appendChild(iconBtn("arrow-right", "打开会话", function (event) { event.stopPropagation(); closeLayers(); select(a.session); }, "打开这个会话"));
+    if (acts.childNodes.length) row.appendChild(acts);
+    return row;
+  }
+  function privLine(line) { return h("span", { class: "private" }, rich(line)); }
   function renderAlerts() {
     const box = document.getElementById("popover");
-    const alerts = (state.overview && state.overview.alerts) || [];
+    const ov = state.overview || {};
+    const open = ov.alerts || [];
+    const dismissed = ov.alerts_dismissed || [];
+    const openCount = typeof ov.alerts_open === "number" ? ov.alerts_open : open.length;
+    // 旧版后端的提醒没有 id：只能看，不能消除。界面上不出现消除按钮，免得点了报错
+    const manageable = open.concat(dismissed).some(function (a) { return a.id; });
     box.textContent = "";
-    box.appendChild(h("h2", { id: "alerts-title", text: "提醒" }),
-      h("p", { class: "hint", text: "AI 每做完一轮，Argus 发现需要你看的问题时发过的提醒（最新在前）。点一条就跳到那个会话。" }));
-    if (!alerts.length) { box.appendChild(h("p", { class: "muted", text: "还没有提醒。" })); return; }
-    alerts.forEach(function (a) {
-      box.appendChild(h("div", { class: "alert", role: "button", tabindex: "0",
-        onclick: function () { closeLayers(); select(a.session); },
-        onkeydown: function (event) { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); closeLayers(); select(a.session); } } },
-        h("div", { class: "top" }, h("span", { class: "dot-inline " + (a.severity || "info"), "aria-hidden": "true" }),
-          h("span", { class: "hl", text: a.headline || "本回合有需要你看的地方" }),
-          h("span", { class: "when" }, stamp(a.ts), titleOf(a.session) ? h("span", { class: "private", text: " · " + titleOf(a.session) }) : null)),
-        h("ul", { class: "ev" }, (a.items || []).slice(0, 4).map(function (line) { return h("li", {}, rich(line)); }))));
-    });
+    const head = h("div", { class: "popover-head" }, h("h2", { id: "alerts-title", text: "提醒" }));
+    if (openCount) head.appendChild(h("span", { class: "count-pill", text: openCount + " 条未处理" }));
+    if (manageable && open.length) head.appendChild(h("button", { type: "button", class: "btn small", title: "把列表里的提醒全部标为已处理（之后可以在下面恢复）", onclick: dismissAllAlerts }, "全部消除"));
+    box.appendChild(head);
+    const body = h("div", { class: "popover-body" });
+    if (!open.length) {
+      body.appendChild(h("div", { class: "alert-empty" }, icon("bell-off", 30),
+        h("p", { text: "没有需要你处理的提醒" }),
+        h("p", { class: "muted", text: "AI 每做完一轮，Argus 发现需要你看的问题时才提醒。" })));
+    } else {
+      open.forEach(function (a) { body.appendChild(alertRow(a, { jump: true, dismiss: manageable })); });
+    }
+    if (state.showDismissed && dismissed.length) {
+      body.appendChild(h("p", { class: "menu-note", text: "已处理的提醒（新的在前）" }));
+      dismissed.forEach(function (a) { body.appendChild(alertRow(a, { jump: true, restore: manageable })); });
+    }
+    box.appendChild(body);
+    if (manageable && dismissed.length) {
+      box.appendChild(h("div", { class: "popover-foot" },
+        h("button", { type: "button", class: "linklike", onclick: function () { state.showDismissed = !state.showDismissed; renderAlerts(); } },
+          (state.showDismissed ? "收起已处理的" : "查看已处理的") + "（" + dismissed.length + "）"),
+        h("span", { class: "spacer" }),
+        state.showDismissed ? h("button", { type: "button", class: "linklike", title: "把已处理的提醒全部恢复成未处理", onclick: restoreAllAlerts }, "全部恢复") : null));
+    }
   }
-  function openGlossary(term) {
+  // 消除 / 恢复一条提醒。成功后直接用返回的数据刷新角标和面板（等下一次轮询也行，但那样要等到下一拍）
+  async function alertsPost(body) {
+    const data = await postJSON("/api/alerts", Object.assign({ token: state.token }, body));
+    const ov = state.overview;
+    if (ov) {
+      ov.alerts = data.alerts || [];
+      ov.alerts_dismissed = data.alerts_dismissed || [];
+      ov.alerts_open = typeof data.alerts_open === "number" ? data.alerts_open : ov.alerts.length;
+      renderStatus(ov);
+    }
+    if (!document.getElementById("popover").hidden) renderAlerts();
+    return data;
+  }
+  async function dismissAlert(id, sid) {
+    try {
+      await alertsPost({ action: "dismiss", id: id });
+      toast("已消除 1 条提醒", { label: "撤销", fn: function () { restoreAlert(id); } });
+      if (sid) invalidateSession(sid);                     // 会话页里的提醒卡要跟着消失：作废缓存重拉详情
+    } catch (err) { toast("没有消除：" + err.message); }
+  }
+  async function restoreAlert(id) {
+    try {
+      const data = await alertsPost({ action: "restore", id: id });
+      toast("已恢复 1 条提醒");
+      const a = (data.alerts || []).filter(function (x) { return x.id === id; })[0];
+      if (a && a.session) invalidateSession(a.session);
+    } catch (err) { toast("没有恢复：" + err.message); }
+  }
+  async function dismissAllAlerts() {
+    const ids = ((state.overview || {}).alerts || []).filter(function (a) { return a.id; }).map(function (a) { return a.id; });
+    if (!ids.length) return;
+    try {
+      await alertsPost({ action: "dismiss", all: true });
+      toast("已消除 " + ids.length + " 条提醒", { label: "撤销", fn: function () { restoreMany(ids); } });
+      invalidateAllSessions();                             // 可能涉及多个会话：把手里所有详情缓存作废，需要时自然重拉
+    } catch (err) { toast("没有消除：" + err.message); }
+  }
+  async function restoreAllAlerts() {
+    try {
+      await alertsPost({ action: "restore", all: true });
+      toast("已恢复全部提醒");
+      invalidateAllSessions();
+    } catch (err) { toast("没有恢复：" + err.message); }
+  }
+  async function restoreMany(ids) {
+    let touched = false;
+    for (let i = 0; i < ids.length; i++) {
+      try { await alertsPost({ action: "restore", id: ids[i] }); touched = true; } catch (err) { /* 一条没恢复不影响其余 */ }
+    }
+    // 恢复之后会话页的提醒卡要回来：这些提醒可能属于任何一个看过的会话，把手里的缓存都作废
+    if (touched) invalidateAllSessions();
+  }
+
+  // ---------- 设置菜单（“显示与设置”） ----------
+  async function saveConfig(set) {
+    const data = await postJSON("/api/config", { token: state.token, set: set });
+    if (state.overview && data.config) state.overview.config = data.config;
+    return data;
+  }
+  async function toggleNotify(rowBtn) {
+    const cfg = (state.overview && state.overview.config) || {};
+    const wasOn = (cfg.notify || "auto") !== "none";      // toast / beep 也算开着：用户关了再开，就回到 auto
+    const next = wasOn ? "none" : "auto";
+    rowBtn.setAttribute("aria-checked", next !== "none" ? "true" : "false");   // 先改显示，失败了再退回来
+    try {
+      await saveConfig({ notify: next });
+      toast(next === "none" ? "已关闭桌面通知" : "已开启桌面通知");
+    } catch (err) {
+      rowBtn.setAttribute("aria-checked", wasOn ? "true" : "false");
+      toast("设置没有保存：" + err.message);
+    }
+  }
+  async function saveSeverity(sel) {
+    const cfg = (state.overview && state.overview.config) || {};
+    const prev = cfg.alert_severity || "high";
+    try {
+      await saveConfig({ alert_severity: sel.value });
+      const hit = ALERT_SEVERITY.filter(function (x) { return x[0] === sel.value; })[0];
+      toast("提醒等级已改为“" + (hit ? hit[1] : sel.value) + "”");
+    } catch (err) {
+      sel.value = prev;
+      toast("设置没有保存：" + err.message);
+    }
+  }
+  function renderSettingsMenu() {
+    const box = document.getElementById("settings-menu");
+    const cfg = (state.overview && state.overview.config) || {};
+    box.textContent = "";
+    box.appendChild(h("button", { type: "button", class: "menu-item", role: "menuitem", title: "正文里带虚线下划线的词都在这里解释",
+      onclick: function () { openGlossary(null, document.getElementById("settings-btn")); } }, icon("book"), h("span", { class: "lbl" }, "术语表")));
+    box.appendChild(h("button", { type: "button", class: "menu-item", role: "menuitem", title: "怎么用 Argus、全部键盘快捷键",
+      onclick: function () { renderHelp(); modalLayer("helpbox", this); } }, icon("help"), h("span", { class: "lbl" }, "快捷键与帮助")));
+    box.appendChild(h("div", { class: "menu-sep" }));
+    box.appendChild(h("button", { type: "button", class: "menu-item", role: "menuitemcheckbox", "aria-checked": settings.privacy ? "true" : "false",
+      title: "模糊名称、指令和操作对象，方便截图和投屏",
+      onclick: function () { settings.privacy = !settings.privacy; saveSettings(); applyPrivacy(); this.setAttribute("aria-checked", settings.privacy ? "true" : "false"); } },
+      icon("eye-off"), h("span", { class: "grow" }, "隐私模式"), h("span", { class: "switch", "aria-hidden": "true" })));
+    const notifyOn = (cfg.notify || "auto") !== "none";
+    box.appendChild(h("button", { type: "button", class: "menu-item", role: "menuitemcheckbox", "aria-checked": notifyOn ? "true" : "false",
+      title: "Argus 发现问题时弹系统通知。关掉只影响弹窗：提醒本身始终会在铃铛里",
+      onclick: function () { toggleNotify(this); } },
+      icon("bell"), h("span", { class: "grow" }, "桌面通知"), h("span", { class: "switch", "aria-hidden": "true" })));
+    const sevSel = h("select", { "aria-label": "提醒等级", onchange: function () { saveSeverity(this); } },
+      ALERT_SEVERITY.map(function (x) { return h("option", { value: x[0], selected: (cfg.alert_severity || "high") === x[0] }, x[1]); }));
+    box.appendChild(h("div", { class: "menu-row" }, icon("warn"), h("span", { class: "grow", text: "提醒等级" }), sevSel));
+    box.appendChild(h("p", { class: "menu-note", text: "AI 每做完一轮，达到这个等级的问题才提醒你。" }));
+    box.appendChild(h("div", { class: "menu-sep" }));
+    const themeSeg = h("div", { class: "theme-seg", role: "group", "aria-label": "配色" });
+    [["auto", "monitor", "跟随系统"], ["light", "sun", "浅色"], ["dark", "moon", "深色"]].forEach(function (t) {
+      themeSeg.appendChild(h("button", { type: "button", dataset: { theme: t[0] }, "aria-pressed": settings.theme === t[0] ? "true" : "false",
+        title: "配色：" + t[2], onclick: function () { settings.theme = t[0]; saveSettings(); applyTheme(); } }, icon(t[1], 13), t[2]));
+    });
+    box.appendChild(h("div", { class: "menu-row wrap" }, h("span", { class: "row-label", text: "配色" }), themeSeg));
+  }
+
+  // ---------- 术语表、帮助 ----------
+  function openGlossary(term, owner) {
     const box = document.getElementById("glossary");
     const list = h("dl", {});
     T.glossary.forEach(function (g, i) {
       list.appendChild(h("div", { class: "term-item", id: "term-" + i, tabindex: "-1" },
         h("dt", { text: g.term }), h("dd", {}, rich(g.text))));
     });
-    box.replaceChildren(h("button", { type: "button", class: "btn small close", onclick: closeLayers }, "关闭 ×"),
+    box.replaceChildren(h("button", { type: "button", class: "btn small close", onclick: closeLayers }, icon("x", 13), "关闭"),
       h("h2", { id: "glossary-title", text: "术语表" }),
       h("p", { class: "hint", text: "正文里带虚线下划线的词都在这里。看不懂哪个词，点它就跳到这里。" }),
       list);
-    layer("glossary", document.getElementById("glossary-btn"));
+    modalLayer("glossary", owner);
     if (term) {
       const i = T.glossary.findIndex(function (g) { return g.term === term; });
       const el = i >= 0 ? document.getElementById("term-" + i) : null;
@@ -670,11 +954,13 @@
     const rows = [["/", "Ctrl + K", "搜索会话"], ["Enter", "", "打开第一个搜索结果"], ["Esc", "", "清空搜索 / 关闭弹出的面板"],
       ["[", "]", "上一个 / 下一个会话"], ["1", "8", "切到第 1 到第 8 个标签页"], ["←", "→", "在标签页之间移动"], ["?", "", "显示或收起这份快捷键"]];
     document.getElementById("helpbox").replaceChildren(
-      h("button", { type: "button", class: "btn small close", onclick: closeLayers }, "关闭 ×"),
+      h("button", { type: "button", class: "btn small close", onclick: closeLayers }, icon("x", 13), "关闭"),
       h("h2", { id: "help-title", text: "怎么用 Argus" }),
       h("ol", { class: "examples" },
         h("li", { text: "左边选一个对话。每个对话下面有一句话，告诉你它有没有问题。" }),
         h("li", { text: "最上面是结论：先看“需要你马上确认”的，再看“建议你做的事”。" }),
+        h("li", { text: "右上角的铃铛是提醒中心：点一条跳到那个对话，处理完点“消除”，它就不会再挂着。" }),
+        h("li", { text: "右上角的“导出”能下载这份对话的审计报告（Markdown / 纯文本 / JSON），或全部对话的一览表格。" }),
         h("li", { text: "哪一条看不懂就点“查看技术细节”；带虚线的词点开有解释。" }),
         h("li", { text: "不是问题的条目点“这不是问题”，它就不再计入；标错了随时能撤销。" })),
       h("h3", { text: "键盘" }),
@@ -687,12 +973,13 @@
   function applyTheme() {
     const root = document.documentElement;
     if (settings.theme === "auto") delete root.dataset.theme; else root.dataset.theme = settings.theme;
-    document.getElementById("theme-icon").textContent = settings.theme === "light" ? "☀" : settings.theme === "dark" ? "☾" : "◐";
-    document.getElementById("theme").title = "配色：" + ({ auto: "跟随系统", light: "浅色", dark: "深色" })[settings.theme] + "（点击切换）";
+    // 设置菜单正开着的话，把三态分段的选中态同步过来
+    document.querySelectorAll(".theme-seg [data-theme]").forEach(function (b) {
+      b.setAttribute("aria-pressed", b.dataset.theme === settings.theme ? "true" : "false");
+    });
   }
   function applyPrivacy() {
     document.body.classList.toggle("privacy", !!settings.privacy);
-    document.getElementById("privacy").setAttribute("aria-pressed", settings.privacy ? "true" : "false");
     if (state.session) document.title = (settings.privacy || !state.session.session.title ? "" : state.session.session.title + " · ") + "Argus";
   }
   function applySettings() {
@@ -701,26 +988,54 @@
     applyPrivacy();
   }
 
+  // ---------- 复制 ----------
+  async function copyText(text, okMsg) {
+    try {
+      if (!navigator.clipboard || !window.isSecureContext) throw new Error("这个页面写不了剪贴板");
+      await navigator.clipboard.writeText(String(text || ""));
+      toast(okMsg || "已复制");
+    } catch (err) { toast("复制失败：" + err.message); }
+  }
+
+  // ---------- 窄屏抽屉 ----------
+  function openDrawer() { document.body.classList.add("drawer-open"); document.getElementById("scrim").hidden = false; }
+  function closeDrawer() { document.body.classList.remove("drawer-open"); document.getElementById("scrim").hidden = true; }
+
   // 给 views.js 用的：常量、状态、工具函数。mark 是"发误报标记"的函数；给文字加高亮的叫 markText
   const A = { SEV, SEV_RANK, VERDICT, VERDICT_ORDER, GOAL_KIND, GOAL_VERDICT, GOAL_ORDER, KIND, TABS, TAB_NAME, T, state, settings, views: {},
     h, fmtTime, stamp, fmtDur, fmtMs, clip, rel, mode, sevLabel, verdictLabel, goalVerdictLabel, goalKindLabel, categoryLabel, tabName, tabClass, sevChip,
     modeChips, hostChip, rich, markText, terms, levelOf, stateText, switchTab, toggleOpen, renderTab, landingTab, titleOf, mark, closeLayers, openGlossary,
-    saveSettings, getJSON, restartLive, updateFresh, loadText, select };
+    saveSettings, getJSON, restartLive, updateFresh, loadText, select, icon, iconBtn, brandMark, toast, copyText, exportMenu, popupLayer, dismissAlert,
+    invalidateSession, closeDrawer };
   window.Argus = A;
+
+  // ---------- 顶栏的图标与事件 ----------
+  function initTopbar() {
+    document.getElementById("logo").appendChild(brandMark(22));
+    const searchIcon = document.querySelector(".side-search .search-icon");
+    if (searchIcon) searchIcon.appendChild(icon("search", 14));
+    const bell = document.getElementById("bell");
+    bell.appendChild(icon("bell"));
+    bell.addEventListener("click", function () { renderAlerts(); popupLayer("popover", bell); });
+    const exportBtn = document.getElementById("export-btn");
+    exportBtn.insertBefore(icon("download"), exportBtn.firstChild);
+    exportBtn.appendChild(icon("chevron-down", 13));
+    exportBtn.addEventListener("click", function () { renderExportMenu(); popupLayer("export-menu", exportBtn); });
+    const settingsBtn = document.getElementById("settings-btn");
+    settingsBtn.appendChild(icon("sliders"));
+    settingsBtn.addEventListener("click", function () { renderSettingsMenu(); popupLayer("settings-menu", settingsBtn); });
+    const toggle = document.getElementById("sidebar-toggle");
+    toggle.appendChild(icon("menu"));
+    toggle.addEventListener("click", function () {
+      if (document.body.classList.contains("drawer-open")) closeDrawer(); else openDrawer();
+    });
+    document.getElementById("scrim").addEventListener("click", closeDrawer);
+  }
 
   // ---------- 事件 ----------
   document.querySelectorAll(".seg-btn").forEach(function (b) {
     b.addEventListener("click", function () { settings.mode = b.dataset.mode; saveSettings(); rerenderAll(); });
   });
-  document.getElementById("theme").addEventListener("click", function () {
-    settings.theme = settings.theme === "auto" ? "light" : settings.theme === "light" ? "dark" : "auto";
-    saveSettings(); applyTheme();
-  });
-  document.getElementById("privacy").addEventListener("click", function () { settings.privacy = !settings.privacy; saveSettings(); applyPrivacy(); });
-  document.getElementById("bell").addEventListener("click", function () { renderAlerts(); layer("popover", this); });
-  document.getElementById("glossary-btn").addEventListener("click", function () { openGlossary(); });
-  document.getElementById("help").addEventListener("click", function () { renderHelp(); layer("helpbox", this); });
-  document.getElementById("copy-brief").addEventListener("click", copyBrief);
 
   const search = document.getElementById("search");
   search.addEventListener("input", function () { state.q = this.value; renderSidebar(); });
@@ -748,7 +1063,22 @@
   document.addEventListener("keydown", function (event) {      // 在页面的任何位置按这些键
     const el = event.target;
     const typing = el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable);
-    if (event.key === "Escape") { if (!document.getElementById("popover").hidden || !document.getElementById("glossary").hidden || !document.getElementById("helpbox").hidden) { closeLayers(); return; } }
+    if (event.key === "Escape") {
+      if (openLayer || backdrop) { closeLayers(); return; }
+      if (document.body.classList.contains("drawer-open")) { closeDrawer(); return; }
+    }
+    // 菜单开着时，上下键在菜单项之间移动
+    if (openLayer && (event.key === "ArrowDown" || event.key === "ArrowUp") && (!el || el.tagName !== "SELECT")
+        && openLayer.querySelector("[role='menuitem']")) {
+      const items = Array.prototype.filter.call(openLayer.querySelectorAll("[role='menuitem']"),
+        function (item) { return item.getAttribute("aria-disabled") !== "true"; });
+      if (items.length) {
+        event.preventDefault();
+        const i = items.indexOf(document.activeElement);
+        items[event.key === "ArrowDown" ? (i + 1) % items.length : (i - 1 + items.length) % items.length].focus();
+      }
+      return;
+    }
     if (typing) return;
     if (event.key === "/" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k")) {
       event.preventDefault();
@@ -757,7 +1087,7 @@
     } else if (event.key === "?" || (event.shiftKey && event.key === "/")) {
       event.preventDefault();
       renderHelp();
-      layer("helpbox", document.getElementById("help"));
+      modalLayer("helpbox", document.getElementById("settings-btn"));
     } else if (event.key === "[" || event.key === "]") {
       const rows = visibleSessions();
       if (!rows.length) return;
@@ -797,6 +1127,7 @@
 
   state.pending = readHash();
   state.filters.subagents = !!settings.subagents;
+  initTopbar();
   applySettings();
   loadText().then(rerenderAll);
   window.setInterval(updateFresh, 1000);
