@@ -399,6 +399,32 @@
       if (sid) el.setAttribute("href", "/api/export?id=" + encodeURIComponent(sid) + "&format=" + (id === "export-md" ? "md" : "json"));
     }
   }
+  // 总结词：当前对话（没有选对话时是全部对话的总览）的审计材料，整理成一段话（见 brief.py），复制下来粘贴给任意一个 AI，
+  // 让它从规则照顾不到的地方再看一遍。Argus 自己不调用任何模型：发不发、发给谁，由用户决定
+  async function copyBrief() {
+    const btn = document.getElementById("copy-brief");
+    const url = "/api/export?format=prompt" + (state.sid ? "&id=" + encodeURIComponent(state.sid) : "");
+    btn.disabled = true;
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const text = await res.text();
+      if (!navigator.clipboard || !window.isSecureContext) throw new Error("这个页面写不了剪贴板");
+      await navigator.clipboard.writeText(text);
+      flash(btn, "已复制，粘贴给 AI 就行");
+    } catch (err) {
+      location.href = url;       // 复制不了（浏览器不让写剪贴板、窗口没有焦点）：退回到下载，用户打开文件自己复制
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  let flashTimer = null;
+  function flash(btn, text) {     // 按钮上的字换一下，过一会儿换回来
+    clearTimeout(flashTimer);
+    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+    btn.textContent = text;
+    flashTimer = setTimeout(function () { btn.textContent = btn.dataset.label; }, 2500);
+  }
 
   // ---------- 会话 ----------
   // 列表里的一行就是这个会话的"指纹"：回合数、调用数、结论计数、末尾时间……任何一项变了它就变
@@ -694,6 +720,7 @@
   document.getElementById("bell").addEventListener("click", function () { renderAlerts(); layer("popover", this); });
   document.getElementById("glossary-btn").addEventListener("click", function () { openGlossary(); });
   document.getElementById("help").addEventListener("click", function () { renderHelp(); layer("helpbox", this); });
+  document.getElementById("copy-brief").addEventListener("click", copyBrief);
 
   const search = document.getElementById("search");
   search.addEventListener("input", function () { state.q = this.value; renderSidebar(); });

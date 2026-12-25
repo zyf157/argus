@@ -17,7 +17,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from argus import __version__, analyze, config, coverage, demo, doctor, hookrunner, install, marks, paths, titles
+from argus import __version__, analyze, brief, config, coverage, demo, doctor, hookrunner, install, marks, paths, titles
 from argus import alerts as alert_mod
 from argus import report as rpt
 from argus.claims import VERDICT_LABEL
@@ -28,6 +28,8 @@ from argus.store import AuditLog, now_iso
 _REF_ID = re.compile(r"F-\d+", re.I)          # 发现的编号；对不上它才按会话名找
 _SEV_MIN = {"low": 1, "medium": 4, "high": 10, "critical": 25}      # --min-severity：这个等级及以上的会话
 _LOGS_KEPT = 20                              # 数据目录里最多留多少份出错记录
+NOTICE = ("注意：总结词里有你的指令原文、AI 的回复摘录、文件路径和命令——发给哪个 AI，这些就会被它和它背后的服务商看到。"
+          "发之前看一眼。")
 
 def _integrity(data_dir) -> str:
     v = AuditLog(data_dir).verify()
@@ -194,6 +196,41 @@ def cmd_report(args) -> int:
         print(f"报告已写入 {args.output}")
     else:
         print(text)
+    return 0
+
+
+def cmd_summary(args) -> int:
+    """总结词：把审计结果整理成一段文字，直接发给任意一个 AI 去分析（材料见 brief.py）。
+    默认是最近有活动的主会话；点名几个会话就每个写一段；--all 是全部会话的总览。"""
+    sessions = analyze.load_sessions(args.data_dir, hostlogs=not args.hook_only)
+    if args.all:
+        res = analyze.with_marks(analyze.analyze_all(sessions), args.data_dir)
+        text = brief.for_overview([analyze.session_summary(sid, res[sid]) for sid in sessions], res, full=args.full, limit=args.limit)
+    else:
+        chosen: list[str] = []
+        for key in (args.sessions or [None]):
+            sid = _pick_session(sessions, key)
+            if sid is None:
+                if not sessions:
+                    print("日志里还没有会话。")
+                else:
+                    print(f"没有找到名称或 ID 包含“{key}”的会话（argus list 可以看有哪些）。")
+                return 1
+            chosen.append(sid)
+        res = analyze.with_marks(analyze.analyze_all({sid: sessions[sid] for sid in dict.fromkeys(chosen)}), args.data_dir)
+        text = brief.for_sessions(res, full=args.full)
+    if args.copy:
+        if not brief.to_clipboard(text):
+            print("没能放进剪贴板（系统里没有可用的剪贴板，或者它正被别的程序占着）。改用 -o 存成文件，再打开复制。", file=sys.stderr)
+            return 1
+        print(f"总结词已经复制（{len(text)} 字）：粘贴给任意一个 AI 就行。{NOTICE}", file=sys.stderr)
+        return 0
+    if args.output:
+        Path(args.output).write_text(text, encoding="utf-8")
+        print(f"总结词已写入 {args.output}（{len(text)} 字）。{NOTICE}")
+        return 0
+    print(f"下面整段就是要发给 AI 的内容。{NOTICE}", file=sys.stderr)
+    print(text, end="")
     return 0
 
 
@@ -529,6 +566,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")
     sp.add_argument("--format", choices=("text", "md", "json"), default="text")
     sp.add_argument("--output", "-o", help="写入文件而不是打印")
+    sp = add("summary", cmd_summary, "总结词：把审计结果整理成一段文字，直接发给任意一个 AI 去分析")
+    sp.add_argument("sessions", nargs="*", help="会话名称或 ID（可只给前缀），可以写几个；默认最近有活动的主会话")
+    sp.add_argument("--all", action="store_true", help="不写单个会话的详细材料，改成全部会话的总览")
+    sp.add_argument("--limit", type=int, help="配合 --all：最多列最近有活动的前 N 个会话")
+    sp.add_argument("--full", action="store_true", help="完整版：指令和总结留得更长，风险发现、改动、关键操作不再省略（默认每段有上限，超出的写明条数）")
+    sp.add_argument("--copy", action="store_true", help="不打印，直接放进剪贴板")
+    sp.add_argument("--output", "-o", help="写入文件而不是打印")
+    sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")
     sp = add("watch", cmd_watch, "实时监视新事件")
     sp.add_argument("--interval", type=float, default=1.0, help="读取间隔（秒）")
     add("verify", cmd_verify, "校验审计日志的哈希链")

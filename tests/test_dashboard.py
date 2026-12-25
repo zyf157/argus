@@ -175,6 +175,32 @@ class DashboardApiTests(TempHome):
         self.assertEqual(status, 200)
         self.assertEqual(len(json.loads(body)["findings"]), 22)
 
+    def test_export_of_a_subagent_report_is_not_broken_by_its_chinese_name(self):
+        """子代理的短编号里有中文（“子代理 demo0001”）。响应头只能放 Latin-1 字符：文件名里带上它，写响应头时出错，
+        而错误处理又在同一个连接上补发了一个 500 的响应头——浏览器收到的是两个响应头拼在一起的残缺回应，下载失败。"""
+        sub = next(s["id"] for s in json.loads(self.get("/api/overview")[1])["sessions"] if s["is_subagent"])
+        for fmt in ("md", "json"):
+            status, body, headers = self.get(f"/api/export?id={sub}&format={fmt}")
+            self.assertEqual(status, 200, body[:200])
+            self.assertEqual(headers["Content-Disposition"], f'attachment; filename="argus-report-subagent-demo0001.{fmt}"')
+        self.assertTrue(body.decode("utf-8").startswith("{"))                 # 最后一次是 json：拿到的是完整的文件，不是报错
+
+    def test_export_the_words_you_send_to_an_ai(self):
+        """总结词：给 AI 看的材料。选了会话是这个会话的详细材料，没选是全部会话的总览（见 brief.py）。"""
+        sid = next(s["id"] for s in json.loads(self.get("/api/overview")[1])["sessions"] if not s["is_subagent"])
+        status, body, headers = self.get(f"/api/export?id={sid}&format=prompt")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        self.assertEqual(headers["Content-Disposition"], 'attachment; filename="argus-summary-demo0000.txt"')
+        text = body.decode("utf-8")
+        self.assertTrue(text.startswith("请你做一次独立的审计复核"))
+        self.assertIn("【逐轮对话】", text)
+        status, body, headers = self.get("/api/export?format=prompt")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Disposition"], 'attachment; filename="argus-summary-all.txt"')
+        self.assertIn("【总览】共 2 个会话", body.decode("utf-8"))
+        self.assertEqual(self.get("/api/export?id=nope&format=prompt")[0], 404)
+
     def test_export_all_sessions_as_csv(self):
         """全部会话一览（给表格软件看）：带 BOM、中文列名、每个会话一行，数字和总览对得上。"""
         rows = json.loads(self.get("/api/overview")[1])["sessions"]

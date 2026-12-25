@@ -16,6 +16,7 @@ import hmac
 import io
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -28,7 +29,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from argus import __version__, analyze, changes as ledger, config, coverage, hostlog, hosts, marks, paths, plain, report as rpt, titles
+from argus import __version__, analyze, brief, changes as ledger, config, coverage, hostlog, hosts, marks, paths, plain, report as rpt, titles
 from argus import alerts as alert_mod
 from argus.classify import tool_action
 from argus.events import Event, build_sessions, from_records
@@ -381,6 +382,14 @@ def _event_row(e: Event, by_call: dict, fallback: bool) -> dict:
     return row
 
 
+def _file_stem(sid: str) -> str:
+    """下载文件名里代表会话的那一段：只用 ASCII。响应头只能放 Latin-1 字符，子代理的短编号（“子代理 demo0001”）直接写进去，
+    写响应头时会出错——而出错之后错误处理又在同一个连接上补发了一个 500 的响应头，浏览器收到的是两个响应头拼在一起的残缺回应。"""
+    if sid.startswith("sess_subagent_agent_"):
+        return "subagent-" + sid[len("sess_subagent_agent_"):][:8]
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", analyze.short_id(sid))
+
+
 def make_handler(state: State):
     class Handler(BaseHTTPRequestHandler):
         server_version = "Argus"
@@ -517,6 +526,9 @@ def make_handler(state: State):
             snap = state.snapshot()
             if fmt == "csv":                                # 所有会话一览，给 Excel / WPS 看
                 return self._csv(state.overview(snap)["sessions"])
+            if fmt == "prompt" and not sid:                 # 总结词的总览（页面上没有选会话时）
+                return self._send(200, brief.for_overview(state.overview(snap)["sessions"], snap.analyses).encode("utf-8"),
+                                  "text/plain; charset=utf-8", {"Content-Disposition": 'attachment; filename="argus-summary-all.txt"'})
             a = snap.analyses.get(sid)
             if a is None:
                 return self._json({"error": "没有这个会话"}, 404)
@@ -524,9 +536,11 @@ def make_handler(state: State):
                 payload = a.as_dict()
                 payload["undo"] = ledger.undo_hints(a)
                 body, ext, ctype = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"), "json", "application/json; charset=utf-8"
+            elif fmt == "prompt":                           # 总结词：直接发给 AI 去分析的材料（见 brief.py）
+                body, ext, ctype = brief.for_session(a).encode("utf-8"), "txt", "text/plain; charset=utf-8"
             else:
                 body, ext, ctype = rpt.render_markdown(a).encode("utf-8"), "md", "text/markdown; charset=utf-8"
-            name = f"argus-report-{analyze.short_id(sid).replace(' ', '-')}.{ext}"
+            name = f"argus-{'summary' if ext == 'txt' else 'report'}-{_file_stem(sid)}.{ext}"
             self._send(200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
 
         def _csv(self, rows: list) -> None:
