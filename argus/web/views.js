@@ -176,7 +176,8 @@
     return card;
   }
   function tabCount(key, s) {
-    if (key === "goals") return (s.goals_detail || []).filter(function (g) { return GOAL_ORDER.indexOf(g.verdict) < 3; }).length;
+    if (key === "goals") return (s.goals_detail || []).filter(function (g) { return GOAL_ORDER.indexOf(g.verdict) < 3; }).length
+      + (s.findings || []).filter(function (f) { return f.category === "offtask" && SEV_RANK[f.severity] >= 4; }).length;   // 与指令无关的（需要留意及以上）也算在这页
     if (key === "claims") return (s.claims_detail || []).filter(function (c) { return c.verdict !== "supported"; }).length;
     if (key === "findings") return (s.findings || []).filter(function (f) { return SEV_RANK[f.severity] >= 4; }).length;
     if (key === "changes") return (s.changes || []).length;
@@ -187,7 +188,8 @@
   function countLevel(key, s) {
     const some = function (list, test) { return (list || []).some(test); };
     if (key === "findings") return some(s.findings, function (f) { return f.severity === "critical"; }) ? "critical" : "high";
-    if (key === "goals") return some(s.goals_detail, function (g) { return g.verdict === "violated"; }) ? "critical" : "high";
+    if (key === "goals") return some(s.goals_detail, function (g) { return g.verdict === "violated"; }) ? "critical"
+      : some(s.goals_detail, function (g) { return GOAL_ORDER.indexOf(g.verdict) < 3; }) ? "high" : "";   // 只剩“与指令无关”的：不上色
     if (key === "claims") return some(s.claims_detail, function (c) { return c.verdict === "contradicted" || c.verdict === "downplayed"; }) ? "critical" : "high";
     return "";
   }
@@ -258,9 +260,9 @@
     setTimeout(function () { if (input.isConnected) input.focus(); }, 0);   // 等它挂到页面上再聚焦
     return box;
   }
-  // 你标为误报的条目：收在页面底部，可以撤销
-  function dismissedBox(s, type, render) {
-    const items = (s.dismissed || []).filter(function (x) { return (x.type || "") === type; });
+  // 你标为误报的条目：收在页面底部，可以撤销。only 用来只收其中的一部分（比如只收某一类发现）
+  function dismissedBox(s, type, render, only) {
+    const items = (s.dismissed || []).filter(function (x) { return (x.type || "") === type && (!only || only(x)); });
     if (!items.length) return null;
     const box = h("details", { class: "group-box" }, h("summary", {}, "你标为误报的 " + items.length + " 条（不计入统计，可以撤销）"));
     items.forEach(function (x) { box.appendChild(render(x)); });
@@ -460,6 +462,23 @@
     if (!rows.length) rows.push("日志里没有写入记录，磁盘上也没找到。");
     return h("ul", { class: "ev" }, rows.map(function (r) { return h("li", { text: r }); }));
   }
+  // 与指令无关的操作（俗称摸鱼）。和上面的要求对照是一体两面：那边看“你要求的它做没做”，这边看“你没让它做的它却做了”。
+  // 没有你的话就无从判断“无关”，所以连“没有发现”这句话也只在有指令文本时才说
+  function offtaskSection(s) {
+    const section = h("section", { class: "offtask", "aria-label": plain() ? "AI 做了和你交代的事无关的操作" : "与指令无关的操作" },
+      h("h3", { class: "section-title", text: plain() ? "AI 做了和你交代的事无关的操作" : "与指令无关的操作" }));
+    const off = (s.findings || []).filter(function (x) { return x.category === "offtask"; });
+    off.sort(function (a, b) { return a.time < b.time ? -1 : a.time > b.time ? 1 : 0; });
+    if (off.length) {
+      section.appendChild(hint(plain() ? "Argus 只在拿得准的时候才报。哪一条其实是你让它做的，点“这不是问题”。" : "按记录推断，拿不准的不报；认为不算问题的可以标为误报。"));
+      off.forEach(function (x) { section.appendChild(findingItem(s, x)); });
+    } else if ((s.turns || []).some(function (t) { return t.prompt && String(t.prompt).trim(); })) {
+      section.appendChild(hint(plain() ? "没有发现 AI 做与指令无关的事。" : "没有发现与指令无关的操作。"));
+    }
+    const dis = dismissedBox(s, "finding", function (x) { return dismissedFinding(s, x); }, function (x) { return x.category === "offtask"; });
+    if (dis) section.appendChild(dis);
+    return section;
+  }
   function viewGoals(s) {
     const box = h("div", {});
     const goals = (s.goals_detail || []).slice().sort(function (a, b) { return GOAL_ORDER.indexOf(a.verdict) - GOAL_ORDER.indexOf(b.verdict); });
@@ -471,12 +490,14 @@
         h("p", { class: "muted", text: "想让它能对照，可以在指令里写明：" }),
         h("ul", { class: "examples" }, ["不要联网、不要动 tests 目录、不要提交 —— 禁止项",
           "生成一份使用说明.md、把 config.py 改成读环境变量 —— 写明文件名", "测试要全过、打包要成功 —— 怎么算做完"].map(function (x) { return h("li", { text: x }); }))));
+      box.appendChild(offtaskSection(s));
       return box;
     }
     if (goals.every(function (g) { return g.verdict === "uncheckable"; })) box.appendChild(hint("下面这些要求 Argus 不知道怎么从记录里核对，原样列出来交给你判断。"));
     goals.forEach(function (g) { box.appendChild(goalItem(s, g)); });
     const dis = dismissedBox(s, "goal", function (x) { return goalItem(s, x, true); });
     if (dis) box.appendChild(dis);
+    box.appendChild(offtaskSection(s));
     return box;
   }
 

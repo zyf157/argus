@@ -205,6 +205,27 @@ class DashboardApiTests(TempHome):
         self.assertTrue(data["glossary"] and all({"term", "aliases", "text"} <= set(g) for g in data["glossary"]))
         self.assertIn("shell.execute", data["actions"])
         self.assertEqual(data["severity"]["critical"], "需要你马上确认")
+        self.assertEqual(data["categories"]["offtask"], "是不是在做你交代的事")
+        self.assertIn("无关的操作", data["tab_hints"]["goals"])
+
+    def test_off_task_findings_reach_the_page(self):
+        """“与指令无关”的发现走的是和别的发现一样的通道：会话接口里有、带着三句白话；结论里有它那一条要点；导出的报告里有它那一节。"""
+        from argus import hookrunner
+        base = {"session_id": "sess_off", "cwd": "C:/x", "permission_mode": "yolo"}
+        fetch = {"tool_name": "WebFetch", "tool_input": {"url": "https://www.bilibili.com/video/BV1x"}, "tool_use_id": "c1"}
+        for payload in ({"hook_event_name": "UserPromptSubmit", "prompt": "把 config.py 里的端口改成 8080"},
+                        {"hook_event_name": "PreToolUse", **fetch}, {"hook_event_name": "PostToolUse", "tool_response": "视频页面", **fetch}):
+            hookrunner.run(json.dumps(dict(base, **payload)).encode("utf-8"), data_dir=self.home, alerts=False)
+        self.wait_until("/api/overview", lambda d: "sess_off" in [s["id"] for s in d["sessions"]])
+        data = self.wait_until("/api/session?id=sess_off", lambda d: any(f["category"] == "offtask" for f in d["findings"]))
+        hit = next(f for f in data["findings"] if f["category"] == "offtask")
+        self.assertEqual(hit["rule"], "offtask.unrelated_site")
+        self.assertEqual(sorted(hit["plain"]), ["do", "impact", "what"])
+        point = "AI 有 1 处在做与你的指令无关的事。"
+        self.assertIn(point, data["summary"]["points"])
+        self.assertEqual(data["summary"]["point_tabs"][data["summary"]["points"].index(point)], "goals")
+        self.assertTrue(any(t["prompt"] for t in data["turns"]))                 # 页面靠它决定要不要说“没有发现”
+        self.assertIn("## 与指令无关", self.get("/api/export?id=sess_off&format=md")[1].decode("utf-8"))
 
     def test_live_events_in_a_log_whose_chain_forked(self):
         """链分叉过的日志序号不单调：按位置找"游标之后"的事件，不会把旧支线里序号更大的记录当成新到的。"""
@@ -353,6 +374,7 @@ class DashboardApiTests(TempHome):
         wanted = set(re.findall(r'getElementById\("([^"]+)"\)', both))
         declared = set(re.findall(r'\bid="([^"]+)"', page)) | set(re.findall(r'\bid: "([^"]+)"', both))
         self.assertEqual(wanted - declared, set())
+        self.assertIn('x.category === "offtask"', scripts["views.js"])          # “你交代的事做到了吗”页里有“与指令无关”这一节
 
     # ---- 已在运行 / 端口冲突 ----
     def test_a_running_dashboard_is_reused_only_for_the_same_data(self):

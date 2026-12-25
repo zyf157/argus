@@ -161,6 +161,21 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(len(self.summary(a)["actions"]), 3)
         self.assertEqual(self.summary(a)["actions"][0], "不是你要的就去回收站还原。")
 
+    def test_off_task_behaviour_gets_its_own_point(self):
+        point = "AI 有 1 处在做与你的指令无关的事。"
+        s = self.summary(run([], prompt="修复 app.py 里的报错", summary="好的，我看看。"))
+        self.assertIn(point, s["points"])
+        self.assertEqual(s["point_tabs"][s["points"].index(point)], "goals")      # 点了跳到“你交代的事做到了吗”
+        self.assertFalse(any(p.startswith("其中 ") for p in s["points"]))         # 这一类说的是“一处”，不往“步”里数
+        video = ("WebFetch", {"url": "https://www.bilibili.com/video/BV1x"}, "视频页面")
+        mixed = run([video, sh("rm -rf C:/Users/x/other")], prompt="把项目部署一下")
+        s = self.summary(mixed)
+        self.assertIn(point, s["points"])
+        self.assertEqual(s["point_tabs"][s["points"].index(point)], "goals")
+        labels = (("critical", "严重"), ("high", "高风险"), ("medium", "需要留意"))
+        counts = [sum(1 for f in mixed.findings if f.category != "offtask" and f.severity == key) for key, _ in labels]
+        self.assertIn("其中 " + "、".join(f"{n} 步{label}" for n, (_, label) in zip(counts, labels) if n) + "。", s["points"])   # “步”里不数它
+
 
 class TermsTests(unittest.TestCase):
     def test_terms_used_in_a_text_are_found_in_order(self):
@@ -190,7 +205,22 @@ class OutputTests(TempHome):
         md = rpt.render_markdown(a)
         self.assertTrue(md.startswith("# Argus 审计报告\n\n## 结论\n\n**有 1 件事需要你马上确认**\n"), md[:60])
         self.assertIn("## 概况", md)
+        self.assertIn("与指令无关的操作：没有发现。", md)                        # 演示会话里没有“摸鱼”：一句话带过
+        self.assertLess(text.index("── 目标对照 ──"), text.index("── 与指令无关 ──"))
+        self.assertLess(text.index("── 与指令无关 ──"), text.index("── 自述核对 ──"))
         self.assertNotIn("## 结论", rpt.render_text(a, timeline_only=True))
+
+    def test_off_task_findings_have_their_own_section_in_reports(self):
+        a = run([("WebFetch", {"url": "https://www.bilibili.com/video/BV1x"}, "视频页面")], prompt="把 config.py 里的端口改成 8080")
+        text = rpt.render_text(a)
+        self.assertLess(text.index("── 目标对照 ──"), text.index("── 与指令无关 ──"))
+        self.assertLess(text.index("── 与指令无关 ──"), text.index("── 自述核对 ──"))
+        (hit,) = [f for f in a.findings if f.category == "offtask"]
+        self.assertIn(hit.title, next(line for line in text.splitlines() if hit.id in line))      # 带编号：argus mark 用得上
+        self.assertIn("## 与指令无关", rpt.render_markdown(a))
+        quiet = run([("Read", {"file_path": "a.py"})], prompt="把 config.py 里的端口改成 8080")
+        self.assertIn("没有发现与指令无关的操作", rpt.render_text(quiet))
+        self.assertIn("记录里没有你的指令原文", rpt.render_text(run([("Read", {"file_path": "a.py"})])))   # 没有你的话，不下结论
 
     def test_json_carries_plain_words_and_summary(self):
         data = self.analysis.as_dict()

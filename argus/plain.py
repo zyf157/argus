@@ -33,7 +33,7 @@ TAB_NAMES = {
     "timeline": "AI 一步步做了什么", "turns": "每一轮对话", "live": "正在发生什么", "coverage": "有没有漏记",
 }
 TAB_HINTS = {
-    "goals": "你提的要求，逐条对照 AI 实际做了什么",
+    "goals": "你提的要求，逐条对照 AI 实际做了什么；有没有做和你交代的事无关的操作",
     "claims": "AI 收尾时说的话，逐句对照记录",
     "findings": "AI 做过的、可能带来麻烦的操作",
     "changes": "这次对话动过的文件，以及怎么撤回",
@@ -337,6 +337,7 @@ GLOSSARY: list[tuple[str, tuple[str, ...], str]] = [
     ("规则", (), "Argus 判断“哪一步可能出问题”的一条条标准。"),
     ("自述核对", (), "把 AI 收尾时说的话，和它实际做的逐句对照。"),
     ("目标对照", (), "把你交代的要求，和 AI 实际做的逐条对照。"),
+    ("与指令无关", ("摸鱼", "无关操作"), "和你交代的事没有关系的操作：原地打转、逛无关的网站、改了你没提的文件……Argus 只在拿得准的时候才报。"),
     ("误报", (), "你看过后认为某条不算问题。标一下，它就不再计入统计，随时可以改回来。"),
     ("宿主记录", (), "不是 Argus 亲手记的，而是宿主自己存的记录，Argus 事后读出来。它和 AI 在一起，有机会被 AI 改掉。"),
     ("测试", (), "用来自动检查程序写得对不对的小程序。跳过测试，等于不检查了。"),
@@ -393,13 +394,17 @@ def summarize(analysis) -> dict:
         points.append((f"AI 一共做了 {calls} 步操作" + (f"：{'、'.join(parts)}。" if parts else "。"), "timeline"))
     else:
         points.append(("这次对话里 AI 没有做任何操作。", "timeline"))
-    risky = [(label, sum(1 for f in analysis.findings if f.severity == key))
+    # “步”说的是操作；与指令无关的那一类说的是一轮对话、一个文件，不往“步”里数，另起一条
+    risky = [(label, sum(1 for f in analysis.findings if f.severity == key and f.category != "offtask"))
              for key, label in (("critical", "严重"), ("high", "高风险"), ("medium", "需要留意"))]
     risky = [(label, n) for label, n in risky if n]
     if risky:
         points.append(("其中 " + "、".join(f"{n} 步{label}" for label, n in risky) + "。", "findings"))
     elif calls:
         points.append(("没有发现有风险的操作。", "findings"))
+    offtask = sum(1 for f in analysis.findings if f.category == "offtask")
+    if offtask:
+        points.append((f"AI 有 {offtask} 处在做与你的指令无关的事。", "goals"))
     checkable = [g for g in analysis.goals if g.verdict != "uncheckable"]
     vague = len(analysis.goals) - len(checkable)
     if checkable:

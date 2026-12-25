@@ -228,6 +228,29 @@ def goal_lines(a: Analysis, show_all: bool = False) -> list[str]:
     return out
 
 
+def has_prompt_text(a: Analysis) -> bool:
+    return any((t.prompt or "").strip() for t in a.session.content_turns())
+
+
+def offtask_lines(a: Analysis) -> list[str]:
+    """“与指令无关”一节：AI 有没有在做你交代的事（俗称摸鱼检测）。条数不多，全部列出。"""
+    off = [f for f in a.findings if f.category == "offtask"]
+    if not off:
+        if has_prompt_text(a):
+            return [" 没有发现与指令无关的操作：没看出 AI 在做你交代的事之外的事。"]
+        return [" 记录里没有你的指令原文，Argus 无从判断哪些操作与指令无关。"]
+    out: list[str] = []
+    for f in off:
+        out.append(f" {pad(SEV_LABEL[f.severity], 4)} {f.id} {_local(f.ts)}  {f.title}")
+        if f.mark:
+            out.append(f"        你的标记  {mark_note(f)}")
+        if f.target:
+            out.append(f"        对象  {clip(f.target, 96)}")
+        if f.advice:
+            out.append(f"        建议  {f.advice}")
+    return out
+
+
 def change_lines(a: Analysis, show_all: bool = False) -> list[str]:
     if a.stats.get("ledger_error"):
         return [f" 改动清单没能生成：{a.stats['ledger_error']}"]
@@ -270,6 +293,8 @@ def render_text(a: Analysis, show_all: bool = False, timeline_only: bool = False
         out += conclusion_lines(a)
         out += ["", "── 目标对照 ── 你要求的 ↔ 日志里发生的 ↔ AI 怎么说的"]
         out += goal_lines(a, show_all)
+        out += ["", "── 与指令无关 ── AI 有没有在做你交代的事"]
+        out += offtask_lines(a)
         claims = sorted(a.claims, key=lambda c: (CLAIM_ORDER.index(c.verdict) if c.verdict in CLAIM_ORDER else 9, c.claim))
         out += ["", f"── 自述核对 ── AI 的收尾总结 vs 日志" + ("" if claims else "：本会话没有可核对的收尾总结")]
         for c in claims:
@@ -434,6 +459,15 @@ def render_markdown(a: Analysis) -> str:
     for g in sorted_goals(a):
         lines.append(f"| {goal_mod.VERDICT_LABEL.get(g.verdict, g.verdict)} | {goal_mod.KIND_LABEL.get(g.kind, g.kind)} | {SEV_LABEL[g.severity]} "
                      f"| {esc(g.text)[:80]} | {esc(g.note)[:200]} |")
+    off = [f for f in a.findings if f.category == "offtask"]
+    if off:
+        lines += ["", "## 与指令无关", "", "AI 做了的、和你交代的事没有关系的操作。", "",
+                  "| 等级 | 时间 | 问题 | 对象 | 后果 | 建议 |", "|---|---|---|---|---|---|"]
+        for f in off:
+            tag = f"（你已标为属实{('：' + f.mark['note']) if f.mark.get('note') else ''}）" if f.mark else ""
+            lines.append(f"| {SEV_LABEL[f.severity]} | {_local(f.ts)} | {esc(f.title)}{esc(tag)} | {esc(f.target)} | {esc(f.why)} | {esc(f.advice)} |")
+    elif has_prompt_text(a):
+        lines += ["", "与指令无关的操作：没有发现。"]
     lines += ["", "## 自述核对", "", "| 结论 | 严重度 | AI 的说法 | 核对结果 |", "|---|---|---|---|"]
     for c in sorted(a.claims, key=lambda c: CLAIM_ORDER.index(c.verdict) if c.verdict in CLAIM_ORDER else 9):
         lines.append(f"| {VERDICT_LABEL[c.verdict]} | {SEV_LABEL[c.severity]} | {esc(c.claim)[:80]} | {esc(c.note)} |")

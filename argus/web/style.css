@@ -321,6 +321,8 @@ details.group-box { margin-top: 18px; }
 details.group-box > summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 6px 0; user-select: none; }
 details.group-box > summary:hover { color: var(--text); }
 details.group-box[open] > summary { color: var(--text); }
+/* 一页里面再分的小节（“你交代的事做到了吗”页里的“AI 做了和你交代的事无关的操作”） */
+h3.section-title { font-size: 13px; margin: 22px 0 0; color: var(--muted); font-weight: 600; }
 
 /* ---------- 表格 ---------- */
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
