@@ -47,7 +47,7 @@ def role(session) -> str:
 
 def facts(session) -> dict:
     """这个会话里模型请求的概况（纯事实，不下结论）。宿主没有这种记录时 known 是 False。
-    lines 是 [(名称, 内容), …]，报告、总结词、界面照着写；其余各项是给界面和测试用的数字。"""
+    lines 是 [(名称, 内容), …]，报告、一句话总结、界面照着写；其余各项是给界面和测试用的数字。"""
     out: dict = {"known": False, "lines": []}
     requests = session.requests
     if not requests:

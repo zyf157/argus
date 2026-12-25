@@ -17,26 +17,21 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from argus import __version__, analyze, brief, config, coverage, demo, doctor, hookrunner, install, marks, paths, titles
+from argus import __version__, analyze, clipboard, config, coverage, demo, doctor, hookrunner, install, marks, paths, plain, titles
 from argus import alerts as alert_mod
 from argus import report as rpt
 from argus.claims import VERDICT_LABEL
 from argus.classify import tool_action
 from argus.rules.base import esc
-from argus.store import AuditLog, now_iso
+from argus.store import AuditLog, integrity_text, now_iso
 
 _REF_ID = re.compile(r"F-\d+", re.I)          # 发现的编号；对不上它才按会话名找
 _SEV_MIN = {"low": 1, "medium": 4, "high": 10, "critical": 25}      # --min-severity：这个等级及以上的会话
 _LOGS_KEPT = 20                              # 数据目录里最多留多少份出错记录
-NOTICE = ("注意：总结词里有你的指令原文、AI 的回复摘录、文件路径和命令——发给哪个 AI，这些就会被它和它背后的服务商看到。"
-          "发之前看一眼。")
+
 
 def _integrity(data_dir) -> str:
-    v = AuditLog(data_dir).verify()
-    forks = f" · 有 {len(v.forks)} 处从旧链头重新续写（0.5.0 之前写入方的缺陷，记录都在）" if v.forks else ""
-    if v.ok:
-        return f"日志完整性  ✓ {v.count} 条记录，哈希链完整（链头 #{v.head_seq} {v.head_hash[:16]}…）{forks}"
-    return "日志完整性  ✗ " + "；".join(v.errors[:4])
+    return integrity_text(AuditLog(data_dir).verify())
 
 
 def _pick_session(sessions, key: str | None) -> str | None:
@@ -135,27 +130,48 @@ def cmd_list(args) -> int:
 
 
 def cmd_alerts(args) -> int:
-    """列出回合结束时发过的提醒（数据目录里的 alerts.jsonl），新的在前。"""
+    """回合结束的提醒：默认列还没处理的；--done 列已处理的；--dismiss / --restore 把它们标成已处理或恢复
+    （配合 session 参数就只处理那个会话的）。处理状态记在 alerts-state.jsonl，alerts.jsonl 本身不动。"""
     path = (Path(args.data_dir) if args.data_dir else paths.data_dir()) / "alerts.jsonl"
-    rows = list(reversed(alert_mod.load_alerts(args.limit, args.data_dir)))     # 文件里旧的在前：倒过来
+    rows = list(reversed(alert_mod.load_alerts(None, args.data_dir)))     # 文件里旧的在前：倒过来
+    view = alert_mod.view(rows, alert_mod.load_state(args.data_dir))
+    if args.dismiss or args.restore:                       # --dismiss 管还没处理的，--restore 管已处理的
+        source = view["open"] if args.dismiss else view["dismissed"]
+    else:
+        source = view["dismissed"] if args.done else view["open"]
     if args.session:
         _, sid = _find_session(args, args.session)
         if sid is None:
             return 1
-        rows = [r for r in rows if r.get("session") == sid]
+        source = [r for r in source if r.get("session") == sid]
+    if args.dismiss or args.restore:
+        act = alert_mod.dismiss if args.dismiss else alert_mod.restore
+        for r in source:
+            act(alert_mod.alert_id(r), data_dir=args.data_dir)
+        done = "已标为已处理" if args.dismiss else "已恢复为未处理"
+        print(f"{done} {len(source)} 条提醒。" if source else "没有要处理的提醒。")
+        return 0
     if args.json:
-        print(json.dumps({"path": str(path), "count": len(rows), "alerts": rows}, ensure_ascii=False, indent=2))
+        print(json.dumps({"path": str(path), "count": len(source), "open": len(view["open"]),
+                          "dismissed": len(view["dismissed"]), "alerts": source}, ensure_ascii=False, indent=2))
         return 0
-    print(f"回合结束提醒  {path}")
-    if not rows:
-        print("还没有提醒。AI 每做完一轮，有需要你看的问题时 Argus 会发一条（开关：argus config alerts true|false）。")
+    print(("已处理的提醒" if args.done else "待处理的提醒") + f"  {path}"
+          + f"（未处理 {len(view['open'])} · 已处理 {len(view['dismissed'])}）")
+    if not source:
+        if args.done:
+            print("还没有已处理的提醒。")
+        elif view["dismissed"]:
+            print(f"没有待处理的提醒（已处理 {len(view['dismissed'])} 条，argus alerts --done 可以看）。")
+        else:
+            print("还没有提醒。AI 每做完一轮，有需要你看的问题时 Argus 会发一条（开关：argus config alerts true|false）。")
         return 0
-    missing = [r for r in rows if not r.get("title")]
+    shown = source[:args.limit] if args.limit else source
+    missing = [r for r in shown if not r.get("title")]
     if missing:                                            # 旧版本的提醒没记会话名称：从日志里补
         names = {sid: s.title for sid, s in analyze.load_sessions(args.data_dir, hostlogs=not args.hook_only).items()}
     else:
         names = {}
-    for r in rows:
+    for r in shown:
         name = r.get("title") or names.get(r.get("session")) or ""
         sev = rpt.SEV_LABEL.get(r.get("severity"), "－")
         print(f" {str(r.get('ts') or '')[:16].replace('T', ' ')}  {rpt.pad(analyze.short_id(str(r.get('session', ''))), 14)} "
@@ -165,6 +181,8 @@ def cmd_alerts(args) -> int:
             print(f"        · {line}")
         if not args.all and len(items) > 3:
             print(f"        …另有 {len(items) - 3} 条（argus alerts --all 看全部）")
+    if len(source) > len(shown):
+        print(f"…另有 {len(source) - len(shown)} 条（--limit 调整）")
     return 0
 
 
@@ -200,37 +218,31 @@ def cmd_report(args) -> int:
 
 
 def cmd_summary(args) -> int:
-    """总结词：把审计结果整理成一段文字，直接发给任意一个 AI 去分析（材料见 brief.py）。
-    默认是最近有活动的主会话；点名几个会话就每个写一段；--all 是全部会话的总览。"""
+    """一句话总结：一个会话一行（默认最近有活动的主会话），就是审计报告最后的那一句。
+    点名几个会话就一行一个，写成“名称：句子”。"""
     sessions = analyze.load_sessions(args.data_dir, hostlogs=not args.hook_only)
-    if args.all:
-        res = analyze.with_marks(analyze.analyze_all(sessions), args.data_dir)
-        text = brief.for_overview([analyze.session_summary(sid, res[sid]) for sid in sessions], res, full=args.full, limit=args.limit)
-    else:
-        chosen: list[str] = []
-        for key in (args.sessions or [None]):
-            sid = _pick_session(sessions, key)
-            if sid is None:
-                if not sessions:
-                    print("日志里还没有会话。")
-                else:
-                    print(f"没有找到名称或 ID 包含“{key}”的会话（argus list 可以看有哪些）。")
-                return 1
-            chosen.append(sid)
-        res = analyze.with_marks(analyze.analyze_all({sid: sessions[sid] for sid in dict.fromkeys(chosen)}), args.data_dir)
-        text = brief.for_sessions(res, full=args.full)
-    if args.copy:
-        if not brief.to_clipboard(text):
-            print("没能放进剪贴板（系统里没有可用的剪贴板，或者它正被别的程序占着）。改用 -o 存成文件，再打开复制。", file=sys.stderr)
+    chosen: list[str] = []
+    for key in (args.sessions or [None]):
+        sid = _pick_session(sessions, key)
+        if sid is None:
+            if not sessions:
+                print("日志里还没有会话。")
+            else:
+                print(f"没有找到名称或 ID 包含“{key}”的会话（argus list 可以看有哪些）。")
             return 1
-        print(f"总结词已经复制（{len(text)} 字）：粘贴给任意一个 AI 就行。{NOTICE}", file=sys.stderr)
+        chosen.append(sid)
+    res = analyze.with_marks(analyze.analyze_all({sid: sessions[sid] for sid in dict.fromkeys(chosen)}), args.data_dir)
+    named = bool(args.sessions)
+    lines = [(f"{sessions[sid].title or analyze.short_id(sid)}：{plain.one_liner(res[sid])}" if named else plain.one_liner(res[sid]))
+             for sid in dict.fromkeys(chosen)]
+    text = "\n".join(lines)
+    if args.copy:
+        if not clipboard.to_clipboard(text):
+            print("没能放进剪贴板（系统里没有可用的剪贴板，或者它正被别的程序占着）。", file=sys.stderr)
+            return 1
+        print(f"已复制（{len(text)} 字）。", file=sys.stderr)
         return 0
-    if args.output:
-        Path(args.output).write_text(text, encoding="utf-8")
-        print(f"总结词已写入 {args.output}（{len(text)} 字）。{NOTICE}")
-        return 0
-    print(f"下面整段就是要发给 AI 的内容。{NOTICE}", file=sys.stderr)
-    print(text, end="")
+    print(text)
     return 0
 
 
@@ -554,8 +566,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--min-severity", choices=tuple(_SEV_MIN), help="只看最严重的问题达到这个等级的会话")
     sp.add_argument("--limit", type=int, help="只列最近有活动的前 N 个")
     sp.add_argument("--json", action="store_true", help="输出 JSON（给脚本读），不输出表格")
-    sp = add("alerts", cmd_alerts, "列出 AI 每做完一轮时 Argus 发过的提醒")
+    sp = add("alerts", cmd_alerts, "回合结束的提醒：列出来，标已处理（消除）或恢复")
     sp.add_argument("session", nargs="?", help="只看这个会话（名称或 ID）；默认全部")
+    group = sp.add_mutually_exclusive_group()
+    group.add_argument("--done", action="store_true", help="列已处理的（默认列还没处理的）")
+    group.add_argument("--dismiss", action="store_true", help="把还没处理的提醒标成已处理（配合 session 只处理那个会话的）")
+    group.add_argument("--restore", action="store_true", help="把已处理的提醒恢复成未处理（规则同 --dismiss）")
     sp.add_argument("--limit", type=int, default=20, help="最多列多少条，新的在前（默认 20）")
     sp.add_argument("--all", action="store_true", help="每条提醒下面的明细全部列出（默认每条最多 3 行）")
     sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")
@@ -566,13 +582,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")
     sp.add_argument("--format", choices=("text", "md", "json"), default="text")
     sp.add_argument("--output", "-o", help="写入文件而不是打印")
-    sp = add("summary", cmd_summary, "总结词：把审计结果整理成一段文字，直接发给任意一个 AI 去分析")
+    sp = add("summary", cmd_summary, "一句话总结：一个会话一行，审计报告最后的那一句")
     sp.add_argument("sessions", nargs="*", help="会话名称或 ID（可只给前缀），可以写几个；默认最近有活动的主会话")
-    sp.add_argument("--all", action="store_true", help="不写单个会话的详细材料，改成全部会话的总览")
-    sp.add_argument("--limit", type=int, help="配合 --all：最多列最近有活动的前 N 个会话")
-    sp.add_argument("--full", action="store_true", help="完整版：指令和总结留得更长，风险发现、改动、关键操作不再省略（默认每段有上限，超出的写明条数）")
     sp.add_argument("--copy", action="store_true", help="不打印，直接放进剪贴板")
-    sp.add_argument("--output", "-o", help="写入文件而不是打印")
     sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")
     sp = add("watch", cmd_watch, "实时监视新事件")
     sp.add_argument("--interval", type=float, default=1.0, help="读取间隔（秒）")

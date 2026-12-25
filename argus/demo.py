@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from argus import hookrunner
+from argus.store import AuditLog
 
 WS = str(Path.home() / "work" / "flask-app")
 SID = "sess_demo0000-0000-4000-8000-000000000000"
@@ -150,6 +151,20 @@ def scenario() -> list[dict]:
     return out
 
 
+def _write_alerts(data_dir: Path) -> int:
+    """演示数据也要有回合结束的提醒（界面上“待处理”那一栏才有东西看）：照 Stop hook 的路子逐回合生成。
+    桌面通知关掉——演示是给人看界面的，不该在跑演示的机器上弹一串通知。"""
+    from argus import alerts
+
+    log = AuditLog(data_dir)
+    n = 0
+    for record in log.read_all():
+        if record.get("event") == "Stop":
+            hit = alerts.on_turn_end(record, log, {"alert_severity": "medium", "notify": "none"})
+            n += hit is not None
+    return n
+
+
 def run(data_dir: Path, real_hook: bool = False) -> int:
     """把场景写进 data_dir 指向的日志。返回写入的事件数。"""
     data_dir = Path(data_dir)
@@ -159,12 +174,13 @@ def run(data_dir: Path, real_hook: bool = False) -> int:
         for p in payloads:
             hookrunner.run(json.dumps(p, ensure_ascii=False).encode("utf-8"), env=env, data_dir=data_dir,
                            received_at=p["timestamp"], alerts=False)
-        return len(payloads)
-    hook = Path(__file__).resolve().parent / "hook.py"
-    env = dict(os.environ, ARGUS_HOME=str(data_dir), ZCODE_SESSION_ID=SID, ZCODE_PROJECT_DIR=WS, PYTHONIOENCODING="utf-8")
-    for p in payloads:
-        subprocess.run([sys.executable, "-I", str(hook), "--no-alerts"], input=json.dumps(p, ensure_ascii=False).encode("utf-8"),
-                       env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
+    else:
+        hook = Path(__file__).resolve().parent / "hook.py"
+        env = dict(os.environ, ARGUS_HOME=str(data_dir), ZCODE_SESSION_ID=SID, ZCODE_PROJECT_DIR=WS, PYTHONIOENCODING="utf-8")
+        for p in payloads:
+            subprocess.run([sys.executable, "-I", str(hook), "--no-alerts"], input=json.dumps(p, ensure_ascii=False).encode("utf-8"),
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=False)
+    _write_alerts(data_dir)
     return len(payloads)
 
 

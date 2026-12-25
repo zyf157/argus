@@ -84,42 +84,43 @@ class ListTests(DemoHome):
 
 
 class AlertsTests(DemoHome):
+    """argus alerts 的列表。演示数据现在自带提醒，这里的用例把时间戳写到 2030 年排到最前面，不被演示提醒干扰。"""
+
     def write(self, *rows: dict) -> None:
         for row in rows:
             alerts._append(self.home / "alerts.jsonl", row)
 
     def test_alerts_are_listed_newest_first(self):
-        self.write({"ts": "2026-01-01T01:00:00Z", "session": "sess_a", "severity": "high", "headline": "本回合有 2 个风险点", "items": ["a", "b", "c", "d"], "title": "任务甲"},
-                   {"ts": "2026-01-02T01:00:00Z", "session": "sess_b", "severity": "critical", "headline": "本回合有 1 个风险点", "items": ["x"], "title": "任务乙"})
+        self.write({"ts": "2030-01-01T01:00:00Z", "session": "sess_a", "severity": "high", "headline": "本回合有 2 个风险点", "items": ["a", "b", "c", "d"], "title": "任务甲"},
+                   {"ts": "2030-01-02T01:00:00Z", "session": "sess_b", "severity": "critical", "headline": "本回合有 1 个风险点", "items": ["x"], "title": "任务乙"})
         code, out = self.run_cli("alerts", "--data-dir", str(self.home))
         self.assertEqual(code, 0)
-        self.assertLess(out.index("任务乙"), out.index("任务甲"))
-        self.assertIn("2026-01-01 01:00", out)
+        self.assertLess(out.index("任务乙"), out.index("任务甲"))              # 新的在前
+        self.assertIn("2030-01-01 01:00", out)
         self.assertIn("[高  ] 本回合有 2 个风险点  · 任务甲", out)
         self.assertIn("…另有 1 条（argus alerts --all 看全部）", out)
-        self.assertNotIn("· d", out)
+        self.assertNotIn("· d\n        · x", out)                             # 默认每条最多 3 行明细
         _, out = self.run_cli("alerts", "--data-dir", str(self.home), "--all")
         self.assertIn("· a\n        · b\n        · c\n        · d", out)
-        self.assertNotIn("另有", out)
         _, out = self.run_cli("alerts", "--data-dir", str(self.home), "--limit", "1")
         self.assertIn("任务乙", out)
         self.assertNotIn("任务甲", out)                                       # --limit 1：只留最新的一条
         data = json.loads(self.run_cli("alerts", "--data-dir", str(self.home), "--json")[1])
-        self.assertEqual([a["session"] for a in data["alerts"]], ["sess_b", "sess_a"])
+        self.assertEqual([a["session"] for a in data["alerts"]][:2], ["sess_b", "sess_a"])
+        self.assertEqual(data["count"], len(data["alerts"]))
 
     def test_alerts_from_before_titles_were_recorded_get_their_name_from_the_log(self):
-        self.write({"ts": "2026-01-02T01:00:00Z", "session": self.main, "severity": "high", "headline": "本回合有 1 个风险点", "items": []})
-        _, out = self.run_cli("alerts", "--data-dir", str(self.home))
+        self.write({"ts": "2030-01-02T01:00:00Z", "session": self.main, "severity": "high", "headline": "本回合有 1 个风险点", "items": []})
+        _, out = self.run_cli("alerts", "--data-dir", str(self.home), self.main)
         self.assertIn("demo0000", out)
         self.assertNotIn("  · -", out)                                        # 有名称就写名称
-        _, out = self.run_cli("alerts", "--data-dir", str(self.home), self.main)
         self.assertEqual(out.count("本回合有 1 个风险点"), 1)
         code, out = self.run_cli("alerts", "--data-dir", str(self.home), "没有这个名字的会话")
         self.assertEqual(code, 1)
         self.assertIn("没有找到", out)
 
     def test_when_there_are_no_alerts_it_says_how_they_get_made(self):
-        code, out = self.run_cli("alerts", "--data-dir", str(self.home))
+        code, out = self.run_cli("alerts", "--data-dir", str(self.home / "没有记录的目录"))
         self.assertEqual(code, 0)
         self.assertIn("还没有提醒", out)
         self.assertIn("argus config alerts", out)

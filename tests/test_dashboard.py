@@ -17,9 +17,10 @@ from unittest import mock
 
 from support import TempHome, rec  # noqa: E402
 
-from argus import dashboard, demo  # noqa: E402
+from argus import analyze, dashboard, demo  # noqa: E402
+from argus import report as rpt  # noqa: E402
 from argus.dashboard import CSP, State, make_handler  # noqa: E402
-from argus.store import AuditLog  # noqa: E402
+from argus.store import AuditLog, integrity_text  # noqa: E402
 
 
 class DashboardApiTests(TempHome):
@@ -30,6 +31,7 @@ class DashboardApiTests(TempHome):
     def setUp(self):
         super().setUp()
         demo.run(self.home)                                             # 一段脚本化的事故会话
+        self.state = State(self.home)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(State(self.home)))
         self.httpd.daemon_threads = True
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -173,44 +175,50 @@ class DashboardApiTests(TempHome):
         self.assertTrue(body.decode("utf-8").startswith("# Argus 审计报告"))
         status, body, headers = self.get(f"/api/export?id={sid}&format=json")
         self.assertEqual(status, 200)
-        self.assertEqual(len(json.loads(body)["findings"]), 22)
+        payload = json.loads(body)
+        self.assertEqual(len(payload["findings"]), 22)
+        self.state.snapshot()
+        self.assertEqual(payload["summary_line"], analyze.session_summary(sid, self.state.analyses[sid])["summary_line"])
+        self.assertTrue(payload["summary_line"].endswith("。"))
+
+    def test_export_text_is_the_same_as_the_cli_report(self):
+        """format=text：和命令行 argus report 打印的一模一样，含末尾的完整性那一行。"""
+        sid = next(s["id"] for s in json.loads(self.get("/api/overview")[1])["sessions"] if not s["is_subagent"])
+        status, body, headers = self.get(f"/api/export?id={sid}&format=text")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        self.assertEqual(headers["Content-Disposition"], f'attachment; filename="argus-report-{sid[5:13]}.txt"')
+        expected = rpt.render_text(self.state.snapshot().analyses[sid]) + "\n\n" + integrity_text(self.state.snapshot().integrity) + "\n"
+        self.assertEqual(body.decode("utf-8"), expected)
+
+    def test_unknown_export_formats_are_a_404(self):
+        status, body, _ = self.get("/api/export?format=csv7")
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body), {"error": "没有这种格式"})
+        status, body, _ = self.get("/api/export?format=prompt")                  # 0.7.0 的总结词已经删掉
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body), {"error": "没有这种格式"})
 
     def test_export_of_a_subagent_report_is_not_broken_by_its_chinese_name(self):
         """子代理的短编号里有中文（“子代理 demo0001”）。响应头只能放 Latin-1 字符：文件名里带上它，写响应头时出错，
         而错误处理又在同一个连接上补发了一个 500 的响应头——浏览器收到的是两个响应头拼在一起的残缺回应，下载失败。"""
         sub = next(s["id"] for s in json.loads(self.get("/api/overview")[1])["sessions"] if s["is_subagent"])
-        for fmt in ("md", "json"):
+        for fmt, ext in (("md", "md"), ("json", "json"), ("text", "txt")):
             status, body, headers = self.get(f"/api/export?id={sub}&format={fmt}")
             self.assertEqual(status, 200, body[:200])
-            self.assertEqual(headers["Content-Disposition"], f'attachment; filename="argus-report-subagent-demo0001.{fmt}"')
-        self.assertTrue(body.decode("utf-8").startswith("{"))                 # 最后一次是 json：拿到的是完整的文件，不是报错
-
-    def test_export_the_words_you_send_to_an_ai(self):
-        """总结词：给 AI 看的材料。选了会话是这个会话的详细材料，没选是全部会话的总览（见 brief.py）。"""
-        sid = next(s["id"] for s in json.loads(self.get("/api/overview")[1])["sessions"] if not s["is_subagent"])
-        status, body, headers = self.get(f"/api/export?id={sid}&format=prompt")
-        self.assertEqual(status, 200)
-        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
-        self.assertEqual(headers["Content-Disposition"], 'attachment; filename="argus-summary-demo0000.txt"')
-        text = body.decode("utf-8")
-        self.assertTrue(text.startswith("请你做一次独立的审计复核"))
-        self.assertIn("【逐轮对话】", text)
-        status, body, headers = self.get("/api/export?format=prompt")
-        self.assertEqual(status, 200)
-        self.assertEqual(headers["Content-Disposition"], 'attachment; filename="argus-summary-all.txt"')
-        self.assertIn("【总览】共 2 个会话", body.decode("utf-8"))
-        self.assertEqual(self.get("/api/export?id=nope&format=prompt")[0], 404)
+            self.assertEqual(headers["Content-Disposition"], f'attachment; filename="argus-report-subagent-demo0001.{ext}"')
+        self.assertTrue(body.decode("utf-8").startswith("Argus 审计报告 · 会话"))     # 最后一次是 text：拿到的是完整的文件，不是报错
 
     def test_export_all_sessions_as_csv(self):
-        """全部会话一览（给表格软件看）：带 BOM、中文列名、每个会话一行，数字和总览对得上。"""
+        """全部会话一览（给表格软件看）：带 BOM、中文列名、每个会话一行，数字和总览对得上，最后一列是一句话总结。"""
         rows = json.loads(self.get("/api/overview")[1])["sessions"]
         status, body, headers = self.get("/api/export?format=csv")
         self.assertEqual(status, 200)
-        self.assertIn("attachment", headers["Content-Disposition"])
+        self.assertEqual(headers["Content-Disposition"], 'attachment; filename="argus-sessions.csv"')
         self.assertTrue(body.startswith(b"\xef\xbb\xbf"))                     # 不带 BOM 的话 Excel 把中文读成乱码
         lines = body.decode("utf-8-sig").splitlines()
         self.assertEqual(lines[0].split(","), ["名称", "会话 ID", "开始", "最后活动", "AI 工具", "工作区", "结论", "严重", "高", "中", "低", "提示",
-                                               "总结不符", "要求没做到", "误报标记", "属实标记"])
+                                               "总结不符", "要求没做到", "误报标记", "属实标记", "一句话总结"])
         table = list(csv.reader(lines[1:]))
         self.assertEqual(len(table), len(rows))
         by_id = {r["id"]: r for r in rows}
@@ -221,6 +229,8 @@ class DashboardApiTests(TempHome):
             self.assertEqual(int(line[12]), sum(row["claims"][k] for k in ("contradicted", "downplayed", "unverified", "undisclosed")))
             self.assertEqual(int(line[13]), row["goals"]["bad"])
             self.assertEqual(int(line[14]), row["marks"]["false_positive"])
+            self.assertEqual(line[16], row["summary_line"])
+            self.assertTrue(line[16].endswith("。"))
 
     def test_plain_text_endpoint(self):
         """界面用的白话文案：术语表（带别名）、各种对照、每个动作的说法、标签页名。"""
@@ -428,6 +438,112 @@ class DashboardApiTests(TempHome):
         free = dashboard._listen(0, dashboard.State(self.home))
         self.addCleanup(free.server_close)
         self.assertGreater(free.server_address[1], 0)
+
+
+class DashboardConfigTests(TempHome):
+    """POST /api/config：界面里只能改提醒相关的三项；安全检查和 /api/marks 完全一样。"""
+
+    def setUp(self):
+        super().setUp()
+        demo.run(self.home)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(State(self.home)))
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.port = self.httpd.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.token = json.loads(self.get("/api/overview")[1])["token"]
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        super().tearDown()
+
+    def get(self, path: str, headers: dict | None = None) -> tuple[int, bytes, dict]:
+        req = urllib.request.Request(self.url + path, headers=dict({"Host": f"127.0.0.1:{self.port}"}, **(headers or {})))
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.read(), dict(resp.headers)
+        except urllib.error.HTTPError as err:
+            return err.code, err.read(), dict(err.headers)
+
+    def post(self, body, headers=None) -> tuple[int, dict, dict]:
+        raw = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        base = {"Host": f"127.0.0.1:{self.port}", "Origin": self.url, "Content-Type": "application/json"}
+        sent = {k: v for k, v in {**base, **(headers or {})}.items() if v is not None}
+        req = urllib.request.Request(self.url + "/api/config", data=raw, headers=sent, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read()), dict(resp.headers)
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read()), dict(err.headers)
+
+    def good(self, **setting) -> dict:
+        return {"token": self.token, "set": setting}
+
+    def test_each_key_accepts_its_legal_values(self):
+        cases = [("notify", "toast"), ("notify", "none"), ("alert_severity", "low"), ("alert_severity", "critical"), ("alerts", False)]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                status, data, _ = self.post(self.good(**{key: value}))
+                self.assertEqual(status, 200)
+                self.assertEqual(data["ok"], True)
+                self.assertEqual(data["config"][key], value)           # 回的是完整配置
+                overview = json.loads(self.get("/api/overview")[1])
+                self.assertEqual(overview["config"][key], value)       # 页面下一次轮询就能看到
+        status, data, _ = self.post(self.good(notify="beep", alerts=True, alert_severity="medium"))   # 一次改三项也行
+        self.assertEqual(status, 200)
+        self.assertEqual((data["config"]["notify"], data["config"]["alerts"], data["config"]["alert_severity"]), ("beep", True, "medium"))
+
+    def test_illegal_values_and_foreign_keys_are_refused(self):
+        cases = [("notify", "never"), ("notify", 3), ("alert_severity", "extreme"), ("alerts", "true"), ("alerts", 1),
+                 ("guard", "ask"), ("dashboard_port", 9999), ("skip_hosts", [])]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                status, data, _ = self.post(self.good(**{key: value}))
+                self.assertEqual(status, 400)
+                self.assertTrue(data["error"])
+        status, data, _ = self.post(self.good(notify="toast", guard="deny"))   # 一项合法混着一项不让改的：整批拒绝
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(self.get("/api/overview")[1])["config"]["notify"], "auto")   # 什么都没写进去
+        for body in ({"token": self.token}, {"token": self.token, "set": "notify"}, {"token": self.token, "set": {}}):
+            with self.subTest(body=body):
+                self.assertEqual(self.post(body)[0], 400)
+
+    def test_requests_that_are_not_from_this_page_are_refused(self):
+        cases = [  # (说明, 请求体, 要替换或去掉的请求头, 期望的状态码)
+            ("令牌不对", {"token": "nope", "set": {"notify": "none"}}, {}, 403),
+            ("别的网站发起", self.good(notify="none"), {"Origin": "http://evil.example"}, 403),
+            ("Host 不对", self.good(notify="none"), {"Host": "evil.example"}, 403),
+            ("不是 JSON", b"set=notify", {"Content-Type": "text/plain"}, 415),
+            ("不是合法的 JSON", b"{not json", {}, 400),
+        ]
+        for name, body, headers, expected in cases:
+            with self.subTest(name):
+                status, data, _ = self.post(body, headers)
+                self.assertEqual(status, expected)
+                self.assertTrue(data["error"])
+        self.assertEqual(json.loads(self.get("/api/overview")[1])["config"]["notify"], "auto")
+
+    def test_settings_follow_the_data_the_dashboard_is_looking_at(self):
+        """--data-dir 看的是另一份数据（演示、测试）：界面里读写的设置是那份数据目录里的，默认数据目录的配置不被动。
+        不然在演示界面里点一下“桌面通知”，改掉的是用户真实的设置。"""
+        other = self.home / "another"
+        demo.run(other)
+        (other / "config.json").write_text(json.dumps({"notify": "beep"}), encoding="utf-8")   # 那份数据自己的设置
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(State(other)))       # 换成看另一份数据的仪表盘
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.port = self.httpd.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.token = json.loads(self.get("/api/overview")[1])["token"]
+        self.assertEqual(json.loads(self.get("/api/overview")[1])["config"]["notify"], "beep")   # 读的是那个目录里的
+        status, _, _ = self.post(self.good(notify="none", alert_severity="low"))
+        self.assertEqual(status, 200)
+        saved = json.loads((other / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual((saved["notify"], saved["alert_severity"]), ("none", "low"))        # 写也写进那个目录
+        self.assertFalse((self.home / "config.json").exists())                               # 默认数据目录的配置没有被碰
 
 
 if __name__ == "__main__":

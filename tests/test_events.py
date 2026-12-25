@@ -10,7 +10,7 @@ from unittest import mock
 
 from support import TempHome, rec, run, session, sh  # noqa: E402
 
-from argus import coverage, doctor, install, report as rpt  # noqa: E402
+from argus import coverage, doctor, install, plain, report as rpt  # noqa: E402
 from argus.events import Event, ToolCall, find_exit_code  # noqa: E402
 from argus.rules import analyze_session  # noqa: E402
 
@@ -144,7 +144,8 @@ class ReportRenderTests(unittest.TestCase):
         self.assertTrue(md.startswith("# Argus 审计报告"))
         self.assertIn("**时间**　", md)
         self.assertIn("| 严重 |", md)                                       # Markdown 表格转义后仍是合法表格
-        self.assertTrue(md.rstrip().endswith("人工确认。"))
+        self.assertIn("最终需人工确认。", md)                                # 来源说明在时间线之后
+        self.assertTrue(md.rstrip().endswith(plain.one_liner(self.a)))      # 报告以一句话总结收尾
 
     def test_structured_rows(self):
         rows = rpt.timeline_rows(self.a)

@@ -182,6 +182,14 @@ class VerifyResult:
                 "head_hash": self.head_hash, "unchained_files": self.unchained_files, "forks": self.forks}
 
 
+def integrity_text(v: VerifyResult) -> str:
+    """校验结果的那一行字（命令行和界面导出共用，保证两边看到的一模一样）。"""
+    forks = f" · 有 {len(v.forks)} 处从旧链头重新续写（0.5.0 之前写入方的缺陷，记录都在）" if v.forks else ""
+    if v.ok:
+        return f"日志完整性  ✓ {v.count} 条记录，哈希链完整（链头 #{v.head_seq} {v.head_hash[:16]}…）{forks}"
+    return "日志完整性  ✗ " + "；".join(v.errors[:4])
+
+
 def _seq_key(rec: dict) -> int:
     return rec.get("seq", 0) if isinstance(rec.get("seq"), int) and rec.get("seq", 0) >= 0 else 10 ** 12
 

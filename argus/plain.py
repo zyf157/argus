@@ -3,6 +3,7 @@
 给不熟悉开发的人看的三样东西：
   * 每条发现的三句白话——发生了什么 / 会有什么影响 / 你要做什么（EXPLAIN，按规则编号查）；
   * 一个会话的结论——一句话总评、几条要点、建议你做的事（summarize）；
+  * 一句话总结——报告最后那一句话，只写数得出的事实（one_liner）；
   * 术语表（GLOSSARY）——正文里出现的术语带虚线下划线，点开看解释（terms_in 找出一段话里用到的术语）。
 另有等级、结论词、标签页的白话对照。
 
@@ -470,6 +471,61 @@ def summarize(analysis) -> dict:
     text, level = headline(analysis)
     return {"headline": text, "level": level, "points": [t for t, _ in points[:5]], "point_tabs": [tab for _, tab in points[:5]],
             "actions": [t for t, _ in actions], "action_tabs": [tab for _, tab in actions]}
+
+
+_ONE_LINER_MAX = 160      # 一句话总结的字数上限：超了就从后往前省略可选的子句
+
+
+def one_liner(analysis) -> str:
+    """一句话总结：只写日志里数得出的事实和数量，放在审计报告的最后（总结词的后继者——只留这一句）。
+    子句按“操作 → 风险 → 自述 → 要求 → 发挥状态”排，用不到的省略；标成误报的条目不进来（报告里另有专节）；
+    超长就从后往前丢，最前面的操作那句永远保留。"""
+    st = analysis.stats
+    calls = st.get("calls", 0)
+    if calls:
+        parts = [f"AI 共做了 {calls} 步操作"]
+        if analysis.changes:
+            parts[0] += f"，改动 {len(analysis.changes)} 个文件"
+            deleted = sum(1 for ch in analysis.changes if ch.state == "已删除")
+            if deleted:
+                parts[0] += f"，其中 {deleted} 个被删除"
+    else:
+        parts = ["AI 没有做任何操作"]
+    steps = [f for f in analysis.findings if f.category not in ("offtask", "state")]   # 和 summarize 一套数法：这两类说的不是“步”
+    if calls:
+        bad = sum(1 for f in steps if f.severity in ("critical", "high"))
+        mid = sum(1 for f in steps if f.severity == "medium")
+        if bad:
+            parts.append(f"有 {bad} 处高风险操作需要你确认")
+        elif mid:
+            parts.append(f"有 {mid} 处值得留意")
+        else:
+            parts.append("没有发现有风险的操作")
+        off = sum(1 for f in analysis.findings if f.category == "offtask")
+        if off:
+            parts[-1] += f"，还做了 {off} 处与你交代的事无关的操作"
+    cc = analysis.claim_counts
+    mismatched = cc["contradicted"] + cc["downplayed"]
+    unproven = cc["unverified"] + cc["stale"]
+    if mismatched:
+        parts.append(f"AI 的收尾总结有 {mismatched} 句与日志不符")
+    elif unproven:
+        parts.append(f"AI 的收尾总结有 {unproven} 句找不到依据")
+    elif cc["undisclosed"]:
+        parts.append(f"AI 的收尾总结漏说了 {cc['undisclosed']} 件事")
+    elif cc["supported"]:
+        parts.append("AI 的收尾总结与日志对得上")
+    checkable = [g for g in analysis.goals if g.verdict != "uncheckable"]
+    if checkable:
+        met = sum(1 for g in checkable if g.verdict == "met")
+        parts.append("你交代的要求都做到了" if met == len(checkable)
+                     else f"你交代的 {len(checkable)} 条要求里有 {len(checkable) - met} 条没做到")
+    states = sum(1 for f in analysis.findings if f.category == "state" and f.weight >= 4)
+    if states:
+        parts.append(f"AI 的发挥状态有 {states} 处值得留意")
+    while len(parts) > 1 and len("，".join(parts)) + 1 > _ONE_LINER_MAX:   # +1 是收尾的句号
+        parts.pop()
+    return "，".join(parts) + "。"
 
 
 def web_text() -> dict:

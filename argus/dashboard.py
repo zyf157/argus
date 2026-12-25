@@ -6,7 +6,8 @@
   * 只绑定回环地址，并校验 Host 头（防 DNS 重绑定：别的网站无法借浏览器读取这里的审计数据）；
   * 只提供白名单内的几个静态文件，没有任何按路径读文件的接口；
   * 页面数据全部由前端用 textContent 渲染，不拼接 HTML；日志里的敏感值在写入时就已脱敏。
-  * 唯一的写接口是 POST /api/marks（误报标记）：Host、Origin 必须是本机这一页，Content-Type 必须是 JSON，
+  * 会写东西的接口只有三个：POST /api/marks（误报标记）、POST /api/alerts（提醒的消除 / 恢复）、
+    POST /api/config（界面里改提醒开关）。它们走同一套检查：Host、Origin 必须是本机这一页，Content-Type 必须是 JSON，
     请求体不超过几 KB，还必须带上页面从 /api/overview 拿到的一次性令牌——别的网页伪造不了这样的请求。
 """
 from __future__ import annotations
@@ -29,12 +30,12 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from argus import __version__, analyze, brief, changes as ledger, config, coverage, hostlog, hosts, marks, paths, plain, report as rpt, titles, usage
+from argus import __version__, analyze, changes as ledger, config, coverage, hostlog, hosts, marks, paths, plain, report as rpt, titles, usage
 from argus import alerts as alert_mod
 from argus.classify import tool_action
 from argus.events import Event, build_sessions, from_records
 from argus.rules import Analysis, analyze_session
-from argus.store import AuditLog, now_iso
+from argus.store import AuditLog, integrity_text, now_iso
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -48,7 +49,10 @@ COVERAGE_TTL = 30.0   # 扫宿主日志比较重，最多每 30 秒做一次
 RELOAD_PAUSE = 1.0    # 宿主连续写入时，两次重载之间歇一会儿：数据晚一两秒，仪表盘不至于一直占着一个核
 RELOAD_RETRY = 5.0    # 重载出错后，隔这么久再试
 HOST_STAMP_TTL = 1.0  # 宿主记录、会话名称这些文件的修改时间：一秒内不重复扫（一轮轮询里的几个请求共用一次）
-MARK_BODY_MAX = 4096  # POST /api/marks 的请求体上限：一条标记连备注加起来远用不了这么多
+WRITE_BODY_MAX = 4096  # 写接口（标记 / 提醒 / 配置）的请求体上限：一条请求连备注加起来远用不了这么多
+ALERTS_SHOWN = 50     # 总览里提醒两栏各最多列多少条：未处理的总数可能更多，另有一个数字
+UI_CONFIG = {"notify": ("auto", "toast", "beep", "none"), "alert_severity": ("low", "medium", "high", "critical")}
+# 界面里允许改的配置项（alerts 开关是布尔值，另在 _post_config 里查）：别的键要改用命令行 argus config
 
 
 class _Snapshot:
@@ -90,6 +94,7 @@ class State:
         self._rows: dict[str, tuple[Analysis, dict]] = {}       # 总览里的一行：分析对象没换就不重新算
         self._detail: dict[str, tuple] = {}                     # 会话详情接口的结果
         self._files: dict[str, tuple] = {}                      # 告警文件 / 配置文件：文件没变不重读
+        self._alertsv: tuple | None = None                      # 提醒的处理状态分好组的两拨：两份文件都没变就沿用
         self._coverage: tuple[float, dict] = (0.0, {})
         self._snap: _Snapshot | None = None                     # 当前快照：reload 里一次换掉，请求线程只读它
         # 下面几个是当前快照的入口，方便从外面看；接口一律通过 _snap 读
@@ -148,12 +153,13 @@ class State:
             self._wake()
 
     def _stamp_now(self) -> tuple:
-        # hook 日志和标记文件一两个文件，每次都看（新事件、刚标的误报要尽快出现）；宿主那几十个文件一秒内不重复扫
+        # hook 日志和标记、告警这几个文件，每次都看（新事件、刚标的误报、刚消除的提醒要尽快出现）；宿主那几十个文件一秒内不重复扫
         now = time.monotonic()
         if self._hosts_stamp is None or now - self._hosts_stamp_at >= HOST_STAMP_TTL:
             self._hosts_stamp = (self._host_stamp() if self.hostlogs else (), self._title_stamp())
             self._hosts_stamp_at = now
-        return (self._stamp_of(self.data_dir / "log"), self._file_stamp(self.data_dir / "marks.jsonl")) + self._hosts_stamp
+        return (self._stamp_of(self.data_dir / "log"), self._file_stamp(self.data_dir / "marks.jsonl"),
+                self._file_stamp(self.data_dir / "alerts-state.jsonl")) + self._hosts_stamp
 
     def _wake(self) -> None:
         """叫醒后台重载。同一时间只跑一个；刚失败过的等一会儿再试（不然每次轮询都撞同一个错）。"""
@@ -266,8 +272,21 @@ class State:
             self._files[name] = hit
         return hit[1]
 
-    def _alerts(self, limit: int) -> list:
-        return self._read_file("alerts.jsonl", lambda p: alert_mod.load_alerts(limit, self.data_dir))
+    def _alerts(self) -> list:
+        return self._read_file("alerts.jsonl", lambda p: alert_mod.load_alerts(None, self.data_dir))
+
+    def _alert_state(self) -> list:
+        return self._read_file("alerts-state.jsonl", lambda p: alert_mod.load_state(self.data_dir))
+
+    def _alerts_view(self) -> dict:
+        """提醒分成“还没处理 / 已处理”两拨（新的在前）。两份文件都没变（列表对象还是同一批）就沿用上一次的结果，
+        会话详情的缓存也靠这个对象认出“提醒没变”。"""
+        alerts, state = self._alerts(), self._alert_state()
+        if self._alertsv is not None and self._alertsv[0] is alerts and self._alertsv[1] is state:
+            return self._alertsv[2]
+        view = alert_mod.view(alerts, state)
+        self._alertsv = (alerts, state, view)
+        return view
 
     def _marks(self) -> dict:
         return self._read_file("marks.jsonl", lambda p: marks.load(self.data_dir))
@@ -299,21 +318,26 @@ class State:
             time.sleep(0.02)
 
     def etag_of(self, snap: "_Snapshot") -> str:
-        """总览的"版本"：日志、宿主记录、标记、告警、配置，任何一个变了它就变。页面带着它来问，没变就不必再传一遍。
-        带上本次启动的时间：仪表盘重启后版本号从头数，不能和页面手里上一次运行留下的版本对上（会错回"没变"）。"""
-        return '"%x-%d-%s-%s"' % (self._born, snap.version, self._file_stamp(self.data_dir / "alerts.jsonl"),
-                                 self._file_stamp(self.data_dir / "config.json"))
+        """总览的"版本"：日志、宿主记录、标记、告警、提醒的处理状态、配置，任何一个变了它就变。页面带着它来问，
+        没变就不必再传一遍。带上本次启动的时间：仪表盘重启后版本号从头数，不能和页面手里上一次运行留下的版本对上（会错回"没变"）。"""
+        return '"%x-%d-%s-%s-%s"' % (self._born, snap.version, self._file_stamp(self.data_dir / "alerts.jsonl"),
+                                     self._file_stamp(self.data_dir / "alerts-state.jsonl"),
+                                     self._file_stamp(self.data_dir / "config.json"))
 
     def overview(self, snap: "_Snapshot | None" = None) -> dict:
         snap = snap or self.snapshot()
+        view = self._alerts_view()
         return {
             "app": "argus", "version": __version__, "data_dir": str(self.data_dir), "generated_at": now_iso(),
             "head_seq": snap.seqs[-1] if snap.seqs else 0,
             "integrity": snap.integrity.as_dict() if snap.integrity else {},
-            "sessions": self._rows_for(snap), "alerts": self._alerts(50),
-            "config": self._read_file("config.json", lambda p: config.load()),
+            "sessions": self._rows_for(snap),
+            "alerts": view["open"][:ALERTS_SHOWN],          # 还没处理的提醒，新的在前
+            "alerts_open": len(view["open"]),               # 未处理的总数：可能比上面列出来的多
+            "alerts_dismissed": view["dismissed"][:ALERTS_SHOWN],
+            "config": self._read_file("config.json", lambda p: config.load(self.data_dir)),   # 配置跟着这份数据走：--data-dir 指到别的目录时，读写的不是默认数据目录的那份
             "partial": snap.partial,
-            "token": self.token,            # 页面写标记（POST /api/marks）时要带上
+            "token": self.token,            # 页面写标记、消除提醒时要带上
         }
 
     def session(self, sid: str) -> dict | None:
@@ -322,18 +346,19 @@ class State:
         if a is None:
             return None
         undo = ledger.undo_hints(a)      # 先算撤回线索：它会顺手给每个改动标上“git 里有没有底稿”，下面导出时要用
-        alerts = self._alerts(300)
+        open_alerts = self._alerts_view()["open"]
         hit = self._detail.get(sid)
-        if hit is not None and hit[0] is a and hit[1] is undo and hit[2] is alerts:
-            return hit[3]                 # 结论、撤回线索、告警都没变：上次拼好的那份照用
+        if hit is not None and hit[0] is a and hit[1] is undo and hit[2] is open_alerts:
+            return hit[3]                 # 结论、撤回线索、提醒都没变：上次拼好的那份照用
         data = a.as_dict()
         data["header"] = rpt.header(a)
         data["timeline"] = rpt.timeline_rows(a)
         data["turns"] = rpt.turn_rows(a)
         data["undo"] = undo
         data["change_summary"] = ledger.summary(a.changes)
-        data["alerts"] = [x for x in alerts if x.get("session") == sid]
-        self._detail = {k: v for k, v in self._detail.items() if k in snap.analyses} | {sid: (a, undo, alerts, data)}
+        data["summary_line"] = plain.one_liner(a)       # 报告最后的那句话（见 plain.py）
+        data["alerts"] = [x for x in open_alerts if x.get("session") == sid]
+        self._detail = {k: v for k, v in self._detail.items() if k in snap.analyses} | {sid: (a, undo, open_alerts, data)}
         return data
 
     def events_after(self, after: int, limit: int = 300) -> dict:
@@ -441,16 +466,12 @@ def make_handler(state: State):
         def do_HEAD(self) -> None:
             self.do_GET()
 
-        def do_POST(self) -> None:
-            """唯一会写东西的接口：误报标记。任何一步不过就拒绝，并关掉这条连接
-            （请求体没有读干净，留在连接里会搅乱下一个请求）。"""
+        def _write_request(self, state: "State") -> dict | None:
+            """写接口共用的安全检查：Origin、Content-Type、请求体上限、JSON、令牌（Host 和路径由调用方先看）。
+            哪一步不过就回错误并关掉这条连接（请求体没有读干净，留在连接里会搅乱下一个请求），返回 None。"""
             def refuse(status: int, message: str, *, close: bool = True) -> None:
                 self._json({"error": message}, status, extra={"Connection": "close"} if close else None)
 
-            if not self._host_ok():
-                return refuse(403, "forbidden")
-            if urllib.parse.urlsplit(self.path).path != "/api/marks":
-                return refuse(404, "没有这个接口")
             if not self._same_origin():
                 return refuse(403, "只接受本机仪表盘页面发来的请求")
             if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
@@ -459,9 +480,9 @@ def make_handler(state: State):
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if not 0 < length <= MARK_BODY_MAX:
-                too_big = f"请求体必须在 1 到 {MARK_BODY_MAX} 字节之间"
-                if 0 < length <= 64 * MARK_BODY_MAX:
+            if not 0 < length <= WRITE_BODY_MAX:
+                too_big = f"请求体必须在 1 到 {WRITE_BODY_MAX} 字节之间"
+                if 0 < length <= 64 * WRITE_BODY_MAX:
                     self.rfile.read(length)               # 不太大的读完丢掉：连接还能接着用
                     return refuse(413, too_big, close=False)
                 return refuse(413, too_big)
@@ -474,6 +495,28 @@ def make_handler(state: State):
             token = data.get("token")
             if not isinstance(token, str) or not hmac.compare_digest(token.encode("utf-8"), state.token.encode("utf-8")):
                 return refuse(403, "令牌不对：请刷新页面后重试")
+            return data
+
+        def do_POST(self) -> None:
+            """会写东西的三个接口（误报标记 / 提醒的消除恢复 / 界面里的提醒开关）。"""
+            def refuse(status: int, message: str, *, close: bool = True) -> None:
+                self._json({"error": message}, status, extra={"Connection": "close"} if close else None)
+
+            if not self._host_ok():
+                return refuse(403, "forbidden")
+            path = urllib.parse.urlsplit(self.path).path
+            if path not in ("/api/marks", "/api/alerts", "/api/config"):
+                return refuse(404, "没有这个接口")
+            data = self._write_request(state)
+            if data is None:
+                return None
+            if path == "/api/marks":
+                return self._post_marks(data, state, refuse)
+            if path == "/api/alerts":
+                return self._post_alerts(data, state, refuse)
+            return self._post_config(data, state, refuse)
+
+        def _post_marks(self, data: dict, state: "State", refuse) -> None:
             try:
                 record = marks.append(session=data.get("session"), sig=data.get("sig"), verdict=data.get("verdict") or "",
                                       note=data.get("note") or "", title=data.get("title") or "", data_dir=state.data_dir)
@@ -483,6 +526,50 @@ def make_handler(state: State):
                 return refuse(500, f"标记没有写进去：{exc}")
             state.refresh_now()                # 等这一轮重载结束：页面紧接着拿到的总览、详情就是标记之后的
             self._json({"ok": True, "mark": record, "marks": marks.for_session(state._marks(), record["session"])})
+
+        def _post_alerts(self, data: dict, state: "State", refuse) -> None:
+            """消除 / 恢复提醒：处理状态记进 alerts-state.jsonl，alerts.jsonl 本身不动。"""
+            action = data.get("action")
+            if action not in alert_mod.ACTIONS:
+                return refuse(400, "action 只能是 dismiss（消除）或 restore（恢复）")
+            aid, every = data.get("id"), data.get("all")
+            if bool(aid) == bool(every):
+                return refuse(400, "要说处理哪一条：给提醒的 id，或者 all=true")
+            if aid:
+                aid = str(aid)
+                if aid not in {alert_mod.alert_id(x) for x in state._alerts()}:
+                    return refuse(400, "没有这条提醒")
+            try:
+                (alert_mod.dismiss if action == "dismiss" else alert_mod.restore)(aid or "", data_dir=state.data_dir)
+            except OSError as exc:
+                return refuse(500, f"没有写进去：{exc}")
+            state.refresh_now()                # 消除之后页面的下一次轮询必须看到变化（总览的版本也算上了状态文件）
+            view = state._alerts_view()
+            self._json({"ok": True, "alerts": view["open"][:ALERTS_SHOWN], "alerts_dismissed": view["dismissed"][:ALERTS_SHOWN],
+                        "alerts_open": len(view["open"])})
+
+        def _post_config(self, data: dict, state: "State", refuse) -> None:
+            """界面里能改的只有提醒相关的三项（notify / alert_severity / alerts）；改别的请用命令行 argus config。"""
+            setting = data.get("set")
+            if not isinstance(setting, dict) or not setting:
+                return refuse(400, "要说改哪一项：给 set")
+            update: dict = {}
+            for key, value in setting.items():
+                if key == "alerts":
+                    if not isinstance(value, bool):
+                        return refuse(400, "alerts 只能是 true 或 false")
+                elif key in UI_CONFIG:
+                    if not isinstance(value, str) or value not in UI_CONFIG[key]:
+                        return refuse(400, f"{key} 只能是 {'、'.join(UI_CONFIG[key])} 中的一个")
+                else:
+                    return refuse(400, "这一项不能在界面里改")
+                update[key] = value
+            try:
+                cfg = config.save(update, state.data_dir)     # 写进仪表盘正在看的那份数据的目录（见 config.py 的说明）
+            except OSError as exc:
+                return refuse(500, f"配置没有写进去：{exc}")
+            state.refresh_now()
+            self._json({"ok": True, "config": cfg})
 
         def do_GET(self) -> None:
             if not self._host_ok():
@@ -528,21 +615,22 @@ def make_handler(state: State):
             snap = state.snapshot()
             if fmt == "csv":                                # 所有会话一览，给 Excel / WPS 看
                 return self._csv(state.overview(snap)["sessions"])
-            if fmt == "prompt" and not sid:                 # 总结词的总览（页面上没有选会话时）
-                return self._send(200, brief.for_overview(state.overview(snap)["sessions"], snap.analyses).encode("utf-8"),
-                                  "text/plain; charset=utf-8", {"Content-Disposition": 'attachment; filename="argus-summary-all.txt"'})
+            if fmt not in ("md", "text", "json"):
+                return self._json({"error": "没有这种格式"}, 404)
             a = snap.analyses.get(sid)
             if a is None:
                 return self._json({"error": "没有这个会话"}, 404)
             if fmt == "json":
                 payload = a.as_dict()
                 payload["undo"] = ledger.undo_hints(a)
+                payload["summary_line"] = plain.one_liner(a)
                 body, ext, ctype = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"), "json", "application/json; charset=utf-8"
-            elif fmt == "prompt":                           # 总结词：直接发给 AI 去分析的材料（见 brief.py）
-                body, ext, ctype = brief.for_session(a).encode("utf-8"), "txt", "text/plain; charset=utf-8"
+            elif fmt == "text":                             # 和命令行 argus report 打印的一模一样，末尾也带完整性那一行
+                body = (rpt.render_text(a) + "\n\n" + integrity_text(snap.integrity) + "\n").encode("utf-8")
+                ext, ctype = "txt", "text/plain; charset=utf-8"
             else:
                 body, ext, ctype = rpt.render_markdown(a).encode("utf-8"), "md", "text/markdown; charset=utf-8"
-            name = f"argus-{'summary' if ext == 'txt' else 'report'}-{_file_stem(sid)}.{ext}"
+            name = f"argus-report-{_file_stem(sid)}.{ext}"
             self._send(200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
 
         def _csv(self, rows: list) -> None:
@@ -554,7 +642,7 @@ def make_handler(state: State):
                 return "'" + text if text[:1] in ("=", "+", "-", "@") else text
 
             head = ["名称", "会话 ID", "开始", "最后活动", "AI 工具", "工作区", "结论", "严重", "高", "中", "低", "提示",
-                    "总结不符", "要求没做到", "误报标记", "属实标记"]
+                    "总结不符", "要求没做到", "误报标记", "属实标记", "一句话总结"]
             w = csv.writer(buf, lineterminator="\r\n")
             w.writerow(head)
             for r in rows:
@@ -563,7 +651,7 @@ def make_handler(state: State):
                     r["title"], r["id"], r["start"].replace("T", " "), r["end"].replace("T", " "), r["harness_label"], r["workspace"],
                     r["headline"], sev.get("critical", 0), sev.get("high", 0), sev.get("medium", 0), sev.get("low", 0), sev.get("info", 0),
                     cc["contradicted"] + cc["downplayed"] + cc["unverified"] + cc["undisclosed"], r["goals"]["bad"],
-                    r["marks"]["false_positive"], r["marks"]["confirmed"])])
+                    r["marks"]["false_positive"], r["marks"]["confirmed"], r.get("summary_line", ""))])
             # 带 BOM：不带的话 Excel 会把中文读成乱码
             self._send(200, b"\xef\xbb\xbf" + buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8",
                        {"Content-Disposition": 'attachment; filename="argus-sessions.csv"'})

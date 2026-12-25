@@ -1,7 +1,11 @@
-"""用户配置（~/.argus/config.json）。每一项都有默认值，文件不存在也能工作。"""
+"""用户配置（数据目录下的 config.json，默认 ~/.argus/config.json）。每一项都有默认值，文件不存在也能工作。
+
+带 --data-dir 看另一份数据时（演示、测试、另一份日志），配置也跟着那份数据走：仪表盘里改的设置写进那个目录的
+config.json，不会动用户真实的配置——不然在演示界面里点一下“桌面通知”的开关，改掉的是用户自己的设置。"""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from argus import paths
 
@@ -25,13 +29,14 @@ def severity_rank(severity: str | None) -> int:
         return 0
 
 
-def config_path():
-    return paths.data_dir() / "config.json"
+def config_path(data_dir=None) -> Path:
+    """配置文件在哪：默认数据目录里的；给了 data_dir（仪表盘 --data-dir 指到的目录）就是那个目录里的。"""
+    return (Path(data_dir) if data_dir else paths.data_dir()) / "config.json"
 
 
-def load() -> dict:
+def load(data_dir=None) -> dict:
     cfg = dict(DEFAULTS)
-    path = config_path()
+    path = config_path(data_dir)
     try:
         with open(path, encoding="utf-8") as f:
             user = json.load(f)
@@ -42,10 +47,10 @@ def load() -> dict:
     return cfg
 
 
-def save(update: dict) -> dict:
-    cfg = load()
+def save(update: dict, data_dir=None) -> dict:
+    cfg = load(data_dir)
     cfg.update({k: v for k, v in update.items() if k in DEFAULTS})
-    path = config_path()
+    path = config_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)

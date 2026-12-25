@@ -1,5 +1,5 @@
 """发挥状态（rules/state.py，俗称降智检测）：三条规则什么时候报、什么时候不报；宿主没记用量时如实说不知道；
-概况和发现进报告、Markdown、总结词、结论和界面接口。"""
+概况和发现进报告、Markdown、结论和界面接口。"""
 from __future__ import annotations
 
 import contextlib
@@ -13,7 +13,7 @@ from unittest import mock
 
 from support import TempHome, rec, session  # noqa: E402
 
-from argus import brief, cli, dashboard, marks, plain, report as rpt, rules  # noqa: E402
+from argus import cli, dashboard, marks, plain, report as rpt, rules  # noqa: E402
 from argus.rules import shell, state  # noqa: E402
 from argus.rules.base import Ctx, SEVERITY_WEIGHT  # noqa: E402
 from argus.usage import Request  # noqa: E402
@@ -296,7 +296,7 @@ class OutputTests(unittest.TestCase):
         self.assertNotIn("未经确认", section)                             # 不是针对某一步的发现：没有“确认没确认”可言
         self.assertNotIn("降智", section)
 
-    def test_markdown_brief_and_json_carry_it(self):
+    def test_markdown_and_json_carry_it(self):
         a = self.switched()
         f = rpt.state_findings(a)[0]
         md = rpt.render_markdown(a)
@@ -304,14 +304,6 @@ class OutputTests(unittest.TestCase):
         self.assertLess(md.index("## 发挥状态"), md.index("## 自述核对"))
         self.assertIn("- **模型**　主对话 GLM-5.4（档位 max） → GLM-5.3-Flash（档位 max）", md)
         self.assertIn(f"| 中 | {when(100, '%H:%M:%S')} | {f.title} | GLM-5.4（档位 max） → GLM-5.3-Flash（档位 max） |", md)
-        text = brief.for_session(a)
-        self.assertIn("“发挥状态”里说的：档位＝", text.split(brief.BEGIN, 1)[0])          # 材料里用到的词，前面解释过
-        self.assertIn("词元＝AI 读写的文字被切成的小块", text.split(brief.BEGIN, 1)[0])
-        block = text[text.index("【发挥状态】"):text.index("【改动清单】")]
-        self.assertIn(f"{f.id} [中] {when(100, '%H:%M:%S')} {f.title}", block)
-        self.assertIn(f"   证据：{when(100)} GLM-5.4（档位 max）（3 次请求）→ GLM-5.3-Flash（档位 max）", block)
-        self.assertIn("（以上是 AI 软件自己记的用量，非独立采集", block)
-        self.assertNotIn(f.title, text[text.index("【风险发现】"):text.index("【与指令无关】")])
         self.assertEqual(plain.explain(f)["what"], "这次对话做到一半，AI 换了模型，或者换了档位。")
         data = a.as_dict()
         self.assertEqual(data["stats"]["state"]["known"], True)
@@ -319,12 +311,10 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(data["findings"][0]["category_label"], "发挥状态")
         self.assertEqual(json.loads(json.dumps(data))["stats"]["state"]["lines"][0], ["模型", "主对话 GLM-5.4（档位 max） → GLM-5.3-Flash（档位 max）"])
 
-    def test_when_the_host_records_nothing_the_brief_and_markdown_say_so(self):
+    def test_when_the_host_records_nothing_the_markdown_says_so(self):
         a, _ = judged(build(["ok"] * 3, recorded=False))
-        text = brief.for_session(a)
-        self.assertIn("【发挥状态】", text)
-        self.assertIn("（AI 软件没有记下这次对话的模型请求，Argus 无从判断 AI 的发挥稳不稳。）", text)
         self.assertIn("## 发挥状态\n\n" + UNKNOWN, rpt.render_markdown(a))
+        self.assertIn("Argus 无从判断 AI 的发挥稳不稳", rpt.render_text(a))
 
     def test_counts_are_written_the_way_people_read_them(self):
         self.assertEqual(state.tokens(9000), "约 9000 词元")
