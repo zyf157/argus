@@ -356,7 +356,8 @@ class State:
         data["turns"] = rpt.turn_rows(a)
         data["undo"] = undo
         data["change_summary"] = ledger.summary(a.changes)
-        data["summary_line"] = plain.one_liner(a)       # 报告最后的那句话（见 plain.py）
+        data["summary_line"] = plain.one_liner(a)       # 只写数量的一句话总结（见 plain.one_liner）
+        data["review_prompt"] = plain.review_prompt(a)  # 总结词：报告最后的那句，页面上带“复制总结词”（见 plain.review_prompt）
         data["alerts"] = [x for x in open_alerts if x.get("session") == sid]
         self._detail = {k: v for k, v in self._detail.items() if k in snap.analyses} | {sid: (a, undo, open_alerts, data)}
         return data
@@ -624,6 +625,7 @@ def make_handler(state: State):
                 payload = a.as_dict()
                 payload["undo"] = ledger.undo_hints(a)
                 payload["summary_line"] = plain.one_liner(a)
+                payload["review_prompt"] = plain.review_prompt(a)
                 body, ext, ctype = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"), "json", "application/json; charset=utf-8"
             elif fmt == "text":                             # 和命令行 argus report 打印的一模一样，末尾也带完整性那一行
                 body = (rpt.render_text(a) + "\n\n" + integrity_text(snap.integrity) + "\n").encode("utf-8")

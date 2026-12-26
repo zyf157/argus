@@ -415,7 +415,7 @@ def render_text(a: Analysis, show_all: bool = False, timeline_only: bool = False
     elif len(rows) == 1:
         rows.append(" （没有符合筛选条件的操作；--all 显示全部）")
     out += rows
-    out += ["", "── 一句话总结 ──", f" {plain.one_liner(a)}"]     # 报告的最后一句：只写数得出的事实（见 plain.py）
+    out += ["", "── 总结词 ──", f" {plain.review_prompt(a)}"]     # 报告的最后一句：给 AI 的提示词（见 plain.review_prompt）
     return "\n".join(out)
 
 
@@ -571,5 +571,5 @@ def render_markdown(a: Analysis) -> str:
                       "其余回合由 Argus 依据 hook 事件日志生成。风险结论是规则判断，最终需人工确认。"]
     else:
         lines += ["", "> 本报告由 Argus 依据 hook 事件日志生成，不依赖 AI 的自述。风险结论是规则判断，最终需人工确认。"]
-    lines += ["", "## 一句话总结", "", plain.one_liner(a)]      # 报告的最后一句：只写数得出的事实（见 plain.py）
+    lines += ["", "## 总结词", "", plain.review_prompt(a)]      # 报告的最后一句：给 AI 的提示词（见 plain.review_prompt）
     return "\n".join(lines) + "\n"

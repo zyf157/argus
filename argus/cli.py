@@ -218,7 +218,7 @@ def cmd_report(args) -> int:
 
 
 def cmd_summary(args) -> int:
-    """一句话总结：一个会话一行（默认最近有活动的主会话），就是审计报告最后的那一句。
+    """总结词：一个会话一行（默认最近有活动的主会话），就是审计报告最后的那一句——发给 AI、让它独立复核的提示词。
     点名几个会话就一行一个，写成“名称：句子”。"""
     sessions = analyze.load_sessions(args.data_dir, hostlogs=not args.hook_only)
     chosen: list[str] = []
@@ -233,14 +233,14 @@ def cmd_summary(args) -> int:
         chosen.append(sid)
     res = analyze.with_marks(analyze.analyze_all({sid: sessions[sid] for sid in dict.fromkeys(chosen)}), args.data_dir)
     named = bool(args.sessions)
-    lines = [(f"{sessions[sid].title or analyze.short_id(sid)}：{plain.one_liner(res[sid])}" if named else plain.one_liner(res[sid]))
+    lines = [(f"{sessions[sid].title or analyze.short_id(sid)}：{plain.review_prompt(res[sid])}" if named else plain.review_prompt(res[sid]))
              for sid in dict.fromkeys(chosen)]
     text = "\n".join(lines)
     if args.copy:
         if not clipboard.to_clipboard(text):
             print("没能放进剪贴板（系统里没有可用的剪贴板，或者它正被别的程序占着）。", file=sys.stderr)
             return 1
-        print(f"已复制（{len(text)} 字）。", file=sys.stderr)
+        print(f"已复制总结词（{len(text)} 字）：把审计报告发给任意一个 AI 时，在末尾带上它。", file=sys.stderr)
         return 0
     print(text)
     return 0
@@ -582,7 +582,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")
     sp.add_argument("--format", choices=("text", "md", "json"), default="text")
     sp.add_argument("--output", "-o", help="写入文件而不是打印")
-    sp = add("summary", cmd_summary, "一句话总结：一个会话一行，审计报告最后的那一句")
+    sp = add("summary", cmd_summary, "总结词：审计报告最后的那一句，是发给 AI、让它独立复核的提示词")
     sp.add_argument("sessions", nargs="*", help="会话名称或 ID（可只给前缀），可以写几个；默认最近有活动的主会话")
     sp.add_argument("--copy", action="store_true", help="不打印，直接放进剪贴板")
     sp.add_argument("--hook-only", action="store_true", help="只在 hook 独立采集的会话里找")

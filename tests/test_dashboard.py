@@ -17,7 +17,7 @@ from unittest import mock
 
 from support import TempHome, rec  # noqa: E402
 
-from argus import analyze, dashboard, demo  # noqa: E402
+from argus import analyze, dashboard, demo, plain  # noqa: E402
 from argus import report as rpt  # noqa: E402
 from argus.dashboard import CSP, State, make_handler  # noqa: E402
 from argus.store import AuditLog, integrity_text  # noqa: E402
@@ -180,6 +180,7 @@ class DashboardApiTests(TempHome):
         self.state.snapshot()
         self.assertEqual(payload["summary_line"], analyze.session_summary(sid, self.state.analyses[sid])["summary_line"])
         self.assertTrue(payload["summary_line"].endswith("。"))
+        self.assertEqual(payload["review_prompt"], plain.review_prompt(self.state.analyses[sid]))   # 总结词也在：整份导出可以直接发给 AI
 
     def test_export_text_is_the_same_as_the_cli_report(self):
         """format=text：和命令行 argus report 打印的一模一样，含末尾的完整性那一行。"""
@@ -311,9 +312,11 @@ class DashboardApiTests(TempHome):
         self.assertEqual(status, 200)                                        # 版本对不上（比如页面第一次打开）：照常给数据
         AuditLog(self.home).append(rec(900, "UserPromptSubmit", prompt="有新记录了", session="sess_new"))
         deadline = time.time() + 8
-        while time.time() < deadline:                                        # 后台重载完成后，版本就变了
+        while time.time() < deadline:                                        # 后台重载完成后，新记录才会出现在数据里
             status, body, headers = self.get("/api/overview", headers={"If-None-Match": etag})
-            if status == 200:
+            # 等的是“新记录到了”，不是第一次 200：宿主的库文件一变，仪表盘也会重载一次、版本号跟着变，
+            # 那一次 200 带的可能还是追加之前的数据——在装着 ZCode / WorkBuddy 的机器上跑测试就会碰上
+            if status == 200 and "sess_new" in [s["id"] for s in json.loads(body)["sessions"]]:
                 break
             time.sleep(0.05)
         self.assertEqual(status, 200)
@@ -411,6 +414,22 @@ class DashboardApiTests(TempHome):
         declared = set(re.findall(r'\bid="([^"]+)"', page)) | set(re.findall(r'\bid: "([^"]+)"', both))
         self.assertEqual(wanted - declared, set())
         self.assertIn('x.category === "offtask"', scripts["views.js"])          # “你交代的事做到了吗”页里有“与指令无关”这一节
+
+    def test_export_and_copy_have_a_single_entry_each(self):
+        """同一个动作不在页面上放两个入口：导出只在顶栏（会话页头不再有“导出审计报告”），复制总结词只在页面最底下那张卡片里。"""
+        _, appjs, _ = self.get("/app.js")
+        _, views, _ = self.get("/views.js")
+        views = views.decode("utf-8")
+        _, html, _ = self.get("/")
+        page = html.decode("utf-8")
+        self.assertEqual(page.count('id="export-menu"'), 1)                 # 导出菜单只有顶栏那一份
+        # 顶栏的导出菜单每次打开都先清空再重画：0.8.0 没清，第二次点“导出”条目就重复一遍
+        self.assertRegex(appjs.decode("utf-8"), r'function renderExportMenu\(\) \{\s*const box = document\.getElementById\("export-menu"\);\s*box\.textContent = "";[^\r\n]*\s*buildExportItems\(box\);')
+        self.assertNotIn("exportMenu", views)
+        self.assertNotIn("导出审计报告", views)                             # 页头的导出按钮已经去掉
+        self.assertNotIn("复制一句话总结", views)                           # 页头的复制按钮并入底部卡片
+        self.assertIn('class: "card oneline", "aria-label": "总结词"', views)
+        self.assertIn("复制总结词", views)
 
     # ---- 已在运行 / 端口冲突 ----
     def test_a_running_dashboard_is_reused_only_for_the_same_data(self):

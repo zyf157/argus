@@ -334,9 +334,8 @@ body.privacy .session .name:hover, body.privacy .private:hover { filter: none; }
 .head h2.s-title.derived { font-weight: 400; }
 .head .sub { color: var(--muted); font-size: 12.5px; margin: 0; overflow-wrap: anywhere; }   /* 只在一行实在放不下时才断：会话 ID 这种长串才会从中间断开，中文照常在字与字之间换行 */
 .head .more { flex: none; }
-/* 会话页页头的操作组：导出（主按钮）、复制一句话总结、详情 */
+/* 会话页页头的操作组：详情（导出只在顶栏放一个入口，复制总结词在页面最底下那张卡片里） */
 .head-actions { display: flex; gap: 8px; align-items: center; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
-.head-actions .anchor { position: relative; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 12px 0 0; }
 .kv dt { color: var(--muted); white-space: nowrap; font-size: 12.5px; }
 .kv dd { margin: 0; word-break: break-all; font-size: 13px; }
@@ -394,11 +393,13 @@ body.privacy .session .name:hover, body.privacy .private:hover { filter: none; }
 .alert .when { color: var(--dim); font-size: 12px; margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .alert .hl { font-weight: 600; }
 .alert ul.ev { margin: 5px 0 0; padding-left: 18px; color: var(--muted); font-size: 12.5px; }
-/* 一句话总结：页面最底下的安静卡片 */
-.oneline { display: flex; align-items: flex-start; gap: 12px; padding: 13px 18px; }
-.oneline h2 { margin: 0; font-size: 12.5px; color: var(--dim); font-weight: 600; white-space: nowrap; padding-top: 2px; }
-.oneline .line { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 13.5px; line-height: 1.6; }
-.oneline .icon-btn { flex: none; }
+/* 总结词：页面最底下的安静卡片，左边是说明和这句话，右边是“复制总结词” */
+.oneline { display: flex; align-items: flex-start; gap: 14px; padding: 13px 18px; }
+.oneline-main { flex: 1 1 auto; min-width: 0; }
+.oneline h2 { margin: 0; font-size: 12.5px; color: var(--dim); font-weight: 600; padding-top: 2px; }
+.oneline .hint { margin: 4px 0 6px; }
+.oneline .line { margin: 0; font-size: 13.5px; line-height: 1.7; overflow-wrap: anywhere; }
+.oneline > .btn { flex: none; }
 
 /* ---------- 标签页 ---------- */
 .tabs {
@@ -587,7 +588,7 @@ tr.turn-row td b { color: var(--text); font-weight: 600; }
   }
   .topbar, .sidebar, .banner, .tabs, .toast, .scrim, .backdrop, .popover, .menu, .drawer, .modal,
   .guide, .head-actions, .toolbar, .markrow, .toggle, details.group-box, .alert-acts, .alert-side,
-  .oneline .icon-btn, .narrow-only { display: none !important; }
+  .oneline > .btn, .narrow-only { display: none !important; }
   html, body { height: auto; background: #fff; }
   .layout { display: block; }
   .content { overflow: visible; padding: 0; }

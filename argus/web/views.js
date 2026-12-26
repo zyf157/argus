@@ -61,10 +61,10 @@
     if ((s.alerts || []).length) parts.push(alertsCard(s.alerts));
     parts.push(tabsBar(s));
     parts.push(h("div", { id: "tabcontent", class: "tabpanel", role: "tabpanel", tabindex: "0" }));
-    // 一句话总结放在整页的最底下：结论已经足够醒目了，它只是给“复制去别处用”的人准备的。
+    // 总结词（发给 AI 的提示词）放在整页的最底下，和审计报告的次序一样：报告的最后一句就是它。
     // 后端把它放在响应顶层；放在 s.session 里也能认出来（老版本兼容）
-    const oneLine = s.summary_line !== undefined ? s.summary_line : info.summary_line;
-    if (oneLine) parts.push(onelineCard(oneLine));
+    const prompt = s.review_prompt !== undefined ? s.review_prompt : info.review_prompt;
+    if (prompt) parts.push(promptCard(prompt));
     // replaceChildren 不像 append 那样跳过 null：不过滤的话页面上会出现一个 "null"
     content.replaceChildren.apply(content, parts.filter(Boolean));
     A.renderTab();
@@ -115,12 +115,15 @@
       A.iconBtn("check", "消除", function () { A.dismissAlert(a.id, a.session); }, "消除这条提醒")));
     return row;
   }
-  // 一句话总结：安静的卡片，复制按钮在右侧
-  function onelineCard(text) {
-    return h("section", { class: "card oneline", "aria-label": "一句话总结" },
-      h("h2", { text: "一句话总结" }),
-      h("p", { class: "line" }, priv(A.rich(text))),
-      A.iconBtn("copy", "复制一句话总结", function () { A.copyText(text, "已复制一句话总结"); }, "复制到剪贴板"));
+  // 总结词：安静的卡片。它是要发给另找的 AI 的提示词，右侧是“复制总结词”（复制它的入口只放这一个地方）
+  function promptCard(text) {
+    const box = h("section", { class: "card oneline", "aria-label": "总结词" });
+    box.appendChild(h("div", { class: "oneline-main" },
+      h("h2", { text: "总结词" }),
+      hint("发给 AI 的一句话提示词：把这份审计报告（右上角“导出”）发给任意一个 AI 时带上它，它就知道要复核什么。"),
+      h("p", { class: "line", text: text })));
+    box.appendChild(btn("复制总结词", function () { A.copyText(text, "已复制总结词"); }, "small", "把这句提示词复制到剪贴板"));
+    return box;
   }
   function kpi(n, label, level, tab) {
     const cls = "kpi" + (level ? " " + level : "");
@@ -142,7 +145,7 @@
       h("div", { class: "main" },
         h("h2", { class: "s-title private" + (info.title_source === "prompt" ? " derived" : ""), title: info.title }, info.title || "会话概览"),
         h("div", { class: "sub" }, sub, info.id ? h("span", { class: "mono", text: " · " + info.id }) : null)),
-      headActions(info, s.summary_line !== undefined ? s.summary_line : info.summary_line)));
+      headActions()));
     if (!plain()) card.appendChild(kpiRow(s));       // 简明模式里这一排放进结论卡，标题卡只留标题，省出高度
     if (state.showHead) {
       // 报告头里除"名称"以外的行（名称已经作为标题显示）
@@ -157,17 +160,9 @@
     }
     return card;
   }
-  // 页头右侧的操作组：导出审计报告（下拉）、复制一句话总结、详情。放这里是因为“看完之后拿走”的动作都发生在这一页
-  function headActions(info, oneLine) {
+  // 页头右侧的操作组：详情。导出只在顶栏放一个入口，复制总结词在页面最底下那张卡片里——同一个动作不在两处各放一个按钮
+  function headActions() {
     const wrap = h("div", { class: "head-actions" });
-    const menu = A.exportMenu();
-    const exportBtn = h("button", { type: "button", class: "btn primary", "aria-haspopup": "true", "aria-expanded": "false",
-      title: "导出这份对话的审计报告：Markdown、纯文本、JSON，或打印成 PDF" },
-      A.icon("download", 15), "导出审计报告", A.icon("chevron-down", 13));
-    exportBtn.addEventListener("click", function () { A.popupLayer(menu, exportBtn); });
-    wrap.appendChild(h("div", { class: "anchor" }, exportBtn, menu));
-    if (oneLine) wrap.appendChild(h("button", { type: "button", class: "btn", title: "复制页面最底下那句“一句话总结”",
-      onclick: function () { A.copyText(oneLine, "已复制一句话总结"); } }, A.icon("copy", 14), "复制一句话总结"));
     const more = btn(state.showHead ? "收起详情" : "详情", function () { state.showHead = !state.showHead; rerender(); },
       "small", "这个对话的完整信息：来源、权限、用过的工具、各项次数");
     more.setAttribute("aria-expanded", state.showHead ? "true" : "false");

@@ -145,7 +145,7 @@ class ReportRenderTests(unittest.TestCase):
         self.assertIn("**时间**　", md)
         self.assertIn("| 严重 |", md)                                       # Markdown 表格转义后仍是合法表格
         self.assertIn("最终需人工确认。", md)                                # 来源说明在时间线之后
-        self.assertTrue(md.rstrip().endswith(plain.one_liner(self.a)))      # 报告以一句话总结收尾
+        self.assertTrue(md.rstrip().endswith(plain.review_prompt(self.a)))   # 报告以总结词（给 AI 的提示词）收尾
 
     def test_structured_rows(self):
         rows = rpt.timeline_rows(self.a)

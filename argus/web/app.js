@@ -720,7 +720,7 @@
 
   // ---------- 导出 ----------
   function exportHref(sid, format) { return "/api/export?id=" + encodeURIComponent(sid) + "&format=" + format; }
-  // 导出菜单的内容。顶栏和会话页各有一份：没选会话时，前四项不可用并说明原因；“全部会话一览”随时可用
+  // 导出菜单的内容。入口只有顶栏这一个（会话页头不再重复放一个）：没选会话时，前四项不可用并说明原因；“全部会话一览”随时可用
   function buildExportItems(box) {
     const sid = state.sid;
     box.appendChild(h("div", { class: "menu-title", text: "导出审计报告" }));
@@ -742,12 +742,10 @@
     box.appendChild(h("a", { class: "menu-item", role: "menuitem", href: "/api/export?format=csv", download: true,
       title: "所有对话的名称、时间、结论和各类数量，导出成表格（CSV）" }, icon("table"), h("span", { class: "lbl" }, "全部会话一览（Excel 表格 .csv）")));
   }
-  function renderExportMenu() { buildExportItems(document.getElementById("export-menu")); }
-  // 会话页页头用的另一份导出菜单：每次渲染现做一份，跟着当前会话走
-  function exportMenu() {
-    const el = h("div", { class: "menu", role: "menu", "aria-label": "导出审计报告", hidden: true });
-    buildExportItems(el);
-    return el;
+  function renderExportMenu() {
+    const box = document.getElementById("export-menu");
+    box.textContent = "";                     // 每次打开都重画：不清空的话条目会一遍一遍叠上去（0.8.0 第二次点“导出”就能看到两份）
+    buildExportItems(box);
   }
 
   // ---------- 提醒中心 ----------
@@ -1005,7 +1003,7 @@
   const A = { SEV, SEV_RANK, VERDICT, VERDICT_ORDER, GOAL_KIND, GOAL_VERDICT, GOAL_ORDER, KIND, TABS, TAB_NAME, T, state, settings, views: {},
     h, fmtTime, stamp, fmtDur, fmtMs, clip, rel, mode, sevLabel, verdictLabel, goalVerdictLabel, goalKindLabel, categoryLabel, tabName, tabClass, sevChip,
     modeChips, hostChip, rich, markText, terms, levelOf, stateText, switchTab, toggleOpen, renderTab, landingTab, titleOf, mark, closeLayers, openGlossary,
-    saveSettings, getJSON, restartLive, updateFresh, loadText, select, icon, iconBtn, brandMark, toast, copyText, exportMenu, popupLayer, dismissAlert,
+    saveSettings, getJSON, restartLive, updateFresh, loadText, select, icon, iconBtn, brandMark, toast, copyText, popupLayer, dismissAlert,
     invalidateSession, closeDrawer };
   window.Argus = A;
 

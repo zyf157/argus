@@ -70,7 +70,7 @@ def session_summary(sid: str, analysis: Analysis) -> dict:
         "marks": analysis.mark_counts,
         # 侧栏里的一句话状态和它的级别（见 plain.py）：需要你马上确认 / 看一眼 / 留意 / 没问题
         "headline": plain.headline(analysis)[0], "level": plain.headline(analysis)[1],
-        "summary_line": plain.one_liner(analysis),      # 报告最后的那句话（见 plain.one_liner）：列表和导出里也带着
+        "summary_line": plain.one_liner(analysis),      # 只写数量的一句话总结（见 plain.one_liner）：会话一览和 CSV 用
         "harness": s.harness, "harness_label": host_label(s.harness), "imported": s.imported,
         "history_turns": s.history_turns,       # 来自宿主记录的回合数：接入 hook 之前的历史（见 hostlog.attach_history）
         # 名称：智能体界面里的任务名称（title_source 是宿主 id），或首条指令（title_source 是 "prompt"）
