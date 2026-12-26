@@ -363,12 +363,12 @@ Argus 可以打成**不依赖 Python 的单个程序目录**：
 ```bash
 bash packaging/build.sh          # Windows → dist/argus/argus.exe；macOS / Linux → dist/argus/argus
 python packaging/collect_licenses.py dist/argus   # 把 Python、PyInstaller 的许可文本放进包里：要把包给别人，这一步就不能省
-python packaging/make_zip.py dist/argus dist/argus-0.8.0-windows-x64.zip   # 压成 zip：拷到别的电脑用的就是这个
+python packaging/make_zip.py dist/argus dist/argus-0.9.0-windows-x64.zip   # 压成 zip：拷到别的电脑用的就是这个
 python packaging/smoke.py dist/argus/argus.exe     # 冒烟测试：在临时目录里跑一遍 hook / list / report / verify / 脱敏
-python packaging/portable_check.py dist/argus-0.8.0-windows-x64.zip   # 可移植性检查：模拟“拷到另一台电脑”之后的完整流程
+python packaging/portable_check.py dist/argus-0.9.0-windows-x64.zip   # 可移植性检查：模拟“拷到另一台电脑”之后的完整流程
 ```
 
-当前版本 0.8.0。打包后命令完全一样（`argus.exe agents`、`argus.exe install --harness zcode`……），hook 直接指向程序本身，
+当前版本 0.9.0。打包后命令完全一样（`argus.exe agents`、`argus.exe install --harness zcode`……），hook 直接指向程序本身，
 所以它天然在工作区之外。用“单目录”而不是“单文件”：单文件每次启动都要先解压，而 hook 每个事件都要启动一次进程。
 拷到别的电脑之前先跑一遍可移植性检查：它把 zip 解压到带空格和中文的新路径、不让 PATH 里有 Python，再造一台“另一台电脑”
 （独立的用户目录，里面装了几个智能体），走一遍安装、hook、诊断、仪表盘，以及“解压后直接双击”“装完又移动了目录”“把历史记录搬过去”
@@ -385,7 +385,7 @@ python packaging/portable_check.py dist/argus-0.8.0-windows-x64.zip   # 可移�
 ### 在另一台电脑上使用
 
 拷过去的是从 [Releases](https://github.com/zyf157/argus/releases) 下载的 zip，或者自己按[打包](#打包)一节压出来的 zip（Windows 版
-`argus-0.8.0-windows-x64.zip`，约 10 MB，解压后 22 MB），那台电脑**不需要装 Python**，要求 Windows 10 及以上、64 位。
+`argus-0.9.0-windows-x64.zip`，约 10 MB，解压后 22 MB），那台电脑**不需要装 Python**，要求 Windows 10 及以上、64 位。
 
 1. 把 zip 拷过去（U 盘、局域网、网盘都行），解压。不要放在智能体会去改动的项目目录里，也不要直接在 U 盘上运行——
    智能体每次调用工具都要运行它。路径里有空格或中文都可以。
@@ -416,7 +416,7 @@ python packaging/portable_check.py dist/argus-0.8.0-windows-x64.zip   # 可移�
 到 [Releases](https://github.com/zyf157/argus/releases) 下载 `argus-<版本>-macos-arm64.zip`，在终端里：
 
 ```bash
-unzip argus-0.8.0-macos-arm64.zip
+unzip argus-0.9.0-macos-arm64.zip
 xattr -cr argus        # 程序没有签名：浏览器下载的文件带着隔离标记，不清掉系统会拦着不让运行
 ./argus/argus          # 一键开始：检测 → 接入 → 打开监视界面
 ```
