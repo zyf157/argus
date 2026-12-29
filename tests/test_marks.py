@@ -8,9 +8,10 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from http.server import ThreadingHTTPServer
 
-from support import TempHome, rec, run, session, sh  # noqa: E402
+from support import TempHome, edit, rec, run, session, sh, write  # noqa: E402
 
 from argus import analyze, cli, demo, marks, report as rpt  # noqa: E402
 from argus.dashboard import State, make_handler  # noqa: E402
@@ -73,6 +74,49 @@ class SignatureTests(unittest.TestCase):
         self.assertLessEqual(len(f.sig), marks.LIMITS["sig"])
         self.assertTrue(f.sig.startswith("finding|delete.outside|c1|turn_1|sha1:"))
         marks.check_sig(f.sig)
+
+    def test_goal_signature_distinguishes_targets_and_legacy_marks_need_a_unique_candidate(self):
+        a = run([write("a.py", "a"), write("b.py", "b")], prompt="生成 a.py b.py")
+        goals = [g for g in a.goals if g.kind == "deliver"]
+        self.assertEqual([g.target for g in goals], ["a.py", "b.py"])
+        self.assertEqual(len({g.sig for g in goals}), 2)
+        self.assertEqual(goals[0].legacy_sig, goals[1].legacy_sig)
+        old = goals[0].legacy_sig
+
+        collided = marks.apply(a, {(a.session.sid, old): FP})
+        self.assertEqual(collided.dismissed, [])                         # 旧签名碰撞：一条也不能误标
+        exact = marks.apply(a, {(a.session.sid, goals[1].sig): FP})
+        self.assertEqual([g.sig for g in exact.dismissed], [goals[1].sig])
+
+        single = replace(a, goals=[goals[0]])
+        legacy = marks.apply(single, {(a.session.sid, old): FP})
+        self.assertEqual([g.target for g in legacy.dismissed], ["a.py"])  # 本会话只有一个候选：兼容旧标记
+
+    def test_sequence_signatures_have_seq_anchors_and_safe_legacy_fallback(self):
+        calls = [sh("python -m pytest", 1), edit("tests/test_a.py", "def test_a(): pass"),
+                 sh("python -m pytest", 1), edit("tests/test_b.py", "def test_b(): pass")]
+        a = run(calls)
+        hits = [f for f in a.findings if f.rule == "tests.modified_after_failure"]
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(hits[0].legacy_sig, hits[1].legacy_sig)
+        self.assertEqual(len({f.sig for f in hits}), 2)
+        self.assertTrue(all(f.sig.endswith(f"seq:{min(f.seqs)}") for f in hits))
+
+        collided = marks.apply(a, {(a.session.sid, hits[0].legacy_sig): FP})
+        self.assertEqual(collided.dismissed, [])
+        exact = marks.apply(a, {(a.session.sid, hits[1].sig): FP})
+        self.assertEqual([f.sig for f in exact.dismissed], [hits[1].sig])
+
+        single = run([sh("python -m pytest", 1), edit("tests/test_a.py", "def test_a(): pass")])
+        hit = next(f for f in single.findings if f.rule == "tests.modified_after_failure")
+        legacy = marks.apply(single, {(single.session.sid, hit.legacy_sig): FP})
+        self.assertEqual([f.sig for f in legacy.dismissed], [hit.sig])
+
+        # 一个旧格式候选 + 一个新格式候选：旧标记只能直接命中旧项，不能再回退命中新项。
+        old_format = replace(hits[0], seqs=[])
+        mixed = replace(a, findings=[old_format, hits[1]])
+        marked = marks.apply(mixed, {(a.session.sid, hits[0].legacy_sig): FP})
+        self.assertEqual([f.sig for f in marked.dismissed], [old_format.sig])
 
 
 class StoreTests(TempHome):

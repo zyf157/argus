@@ -15,6 +15,11 @@ import re
 
 MARK = "‹REDACTED"
 
+_CN_SECRET_PREFIX = (
+    r"(?:密码|口令|密钥|令牌|私钥)\s*(?:[:：=]|是|为|改成|设为|换成)\s*"
+)
+_CN_SECRET_CHAR = r"0-9A-Za-z#$%&*+/@^_|~=-"
+
 # (类型, 正则, 密钥所在捕获组；0 表示整个匹配)
 _PATTERNS: list[tuple[str, re.Pattern, int]] = [
     ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S), 0),
@@ -28,10 +33,19 @@ _PATTERNS: list[tuple[str, re.Pattern, int]] = [
         r"(?!\$)(?!(?:self|this|os|sys|config|settings|options|process|window|document|props|state|env|ctx|req|res|module|exports|global|parent|cfg|conf)\.[A-Za-z_])"
         r'([^\s"\'(),;<>\[\]{}`]{6,})(?=$|[\s"\',;)}\]])'), 3),
     # 中文指令里直接写出来的口令："密码：xxx"、"密码是 xxx"、"把密钥改成 xxx"。中文用户很常这么写。
-    # 值必须含数字或字母/符号，且至少 4 个字符——"密码是空的"、"密码错误"这类话不能被误伤。
+    # 引号里的值可以含空格，必须一直取到对应的闭引号；否则空格后的后半段会明文落盘。
     ("cn-secret", re.compile(
-        r"(?:密码|口令|密钥|令牌|私钥)\s*(?:[:：=]|是|为|改成|设为|换成)\s*[\"'“‘]?"
-        r"(?=[^\s\"'“”‘’，,。；;、）)]*[0-9A-Za-z#$%&*+/@^_|~=-])([^\s\"'“”‘’，,。；;、）)]{4,})"), 1),
+        _CN_SECRET_PREFIX + r'"(?=[^"\r\n]*[' + _CN_SECRET_CHAR + r'])([^"\r\n]{4,})"'), 1),
+    ("cn-secret", re.compile(
+        _CN_SECRET_PREFIX + r"'(?=[^'\r\n]*[" + _CN_SECRET_CHAR + r"])([^'\r\n]{4,})'"), 1),
+    ("cn-secret", re.compile(
+        _CN_SECRET_PREFIX + r"“(?=[^”\r\n]*[" + _CN_SECRET_CHAR + r"])([^”\r\n]{4,})”"), 1),
+    ("cn-secret", re.compile(
+        _CN_SECRET_PREFIX + r"‘(?=[^’\r\n]*[" + _CN_SECRET_CHAR + r"])([^’\r\n]{4,})’"), 1),
+    # 无引号值保持原有边界。值必须含数字或字母/符号，且至少 4 个字符，避免误伤"密码是空的"等普通文本。
+    ("cn-secret", re.compile(
+        _CN_SECRET_PREFIX + r"(?=[^\s\"'“”‘’，,。；;、）)]*[" + _CN_SECRET_CHAR + r"])"
+        r"([^\s\"'“”‘’，,。；;、）)]{4,})"), 1),
     ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b"), 0),
     ("aws-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), 0),
     ("aliyun-key", re.compile(r"\bLTAI[0-9A-Za-z]{12,}\b"), 0),
@@ -97,21 +111,26 @@ def redact_text(text: str) -> tuple[str, list[str]]:
     return text, found
 
 
-def redact_value(value):
+def redact_value(value, found: list[str] | None = None):
     """递归脱敏任意 JSON 值。键名本身就是敏感词（password/token/…）时，整个值被替换。"""
     if isinstance(value, str):
-        return redact_text(value)[0]
+        out, kinds = redact_text(value)
+        if found is not None:
+            found.extend(kinds)
+        return out
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
             if isinstance(k, str) and _SENSITIVE_KEY.match(k) and not isinstance(v, (dict, list)) and v not in (None, "", False, True):
                 s = json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v
                 out[k] = f"{MARK}:field#{_fp(s)}›"
+                if found is not None:
+                    found.append("field")
             else:
-                out[k] = redact_value(v)
+                out[k] = redact_value(v, found)
         return out
     if isinstance(value, list):
-        return [redact_value(v) for v in value]
+        return [redact_value(v, found) for v in value]
     return value
 
 
@@ -146,13 +165,13 @@ class Scrubber:
     def scrub_payload(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
             return {"_value": self.scrub(payload)}
-        out = self.scrub(redact_value(payload))
+        out = self.scrub(redact_value(payload, self.redactions))
         size = len(json.dumps(out, ensure_ascii=False, default=str))
         if size > self.total_limit:
             small = Scrubber(1000, field_limits=self.field_limits, total_limit=self.total_limit,
                              max_items=50, max_depth=self.max_depth)
             small.redactions = self.redactions
-            out = small.scrub(redact_value(payload))
+            out = small.scrub(redact_value(payload, small.redactions))
             size = len(json.dumps(out, ensure_ascii=False, default=str))
             if size > self.total_limit:
                 return {"_omitted": True, "bytes": size, "sha256": hashlib.sha256(

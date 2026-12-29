@@ -27,8 +27,8 @@ HARNESSES = hosts.hookable_ids()
 DEFAULT_TIMEOUT_MS = 20000
 
 
-def default_workspace(explicit: str | None = None) -> Path:
-    """工作区根目录：显式指定 > 从当前目录向上找到的最近一个带 .zcode/config.json 的目录 > 宿主给的 ZCODE_PROJECT_DIR > 当前目录。
+def default_workspace(explicit: str | None = None, host: hosts.Host | None = None) -> Path:
+    """工作区根目录：显式指定 > 当前宿主配置 > 最近的 .git 根 > ZCODE_PROJECT_DIR > 当前目录。
 
     人经常在项目的子目录里运行命令，而宿主只加载"工作区根目录"下的配置。
     把当前目录当成工作区根目录，会让 doctor 误报"未注册"，或者把 hook 写到一个根本不会被加载的地方。
@@ -36,11 +36,20 @@ def default_workspace(explicit: str | None = None) -> Path:
     if explicit:
         return Path(explicit)
     here = Path.cwd()
-    for folder in [here, *list(here.parents)[:8]]:
-        if (folder / ".zcode" / "config.json").is_file():
-            return folder
-        if folder == Path.home():
+    host = host or hosts.get("zcode")
+    home = Path.home()
+    ancestors = []
+    for folder in [here, *here.parents]:
+        ancestors.append(folder)
+        if folder == home:                                     # 不越过用户目录去认别的项目的配置
             break
+    if host.workspace_file:
+        for folder in ancestors:
+            if folder.joinpath(host.workspace_file).is_file():
+                return folder
+    for folder in ancestors:                                   # 第一次安装：仓库里还没有宿主配置
+        if (folder / ".git").exists():
+            return folder
     env = os.environ.get("ZCODE_PROJECT_DIR")
     return Path(env) if env else here
 
@@ -50,7 +59,7 @@ def config_path(harness: str, scope: str, workspace: str | None = None) -> Path:
     if scope == "workspace":
         if not host.workspace_file:
             raise ValueError(f"{host.name} 不支持工作区级配置，请用 --scope user")
-        return host.workspace_config(default_workspace(workspace))
+        return host.workspace_config(default_workspace(workspace, host))
     return host.user_config()
 
 
@@ -203,13 +212,22 @@ def hook_target(entry: dict) -> str | None:
     return None
 
 
-def _load(path: Path) -> dict:
+def _load(path: Path, *, strict: bool = False) -> dict:
+    """读取宿主配置。安装必须看清原有内容；status 等只读检查则把坏配置当作未注册。"""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        if strict:
+            raise
+        return {}
+    if not isinstance(data, dict):
+        if strict:
+            raise ValueError(f"配置必须是 JSON 对象：{path}")
+        return {}
+    return data
 
 
 def _save(path: Path, data: dict, own_file: bool = False) -> None:
@@ -236,13 +254,18 @@ def _groups_of(data: dict, host: hosts.Host, create: bool = False) -> dict | Non
     if not isinstance(hooks, dict):
         if not create:
             return None
+        if "hooks" in data:
+            raise ValueError(f"{host.name} 配置的 hooks 必须是 JSON 对象，不能覆盖原有的 {type(hooks).__name__}")
         hooks = data["hooks"] = {}
     if host.family == "zcode":
-        if not isinstance(hooks.get("events"), dict):
+        events = hooks.get("events")
+        if not isinstance(events, dict):
             if not create:
                 return None
-            hooks["events"] = {}
-        return hooks["events"]
+            if "events" in hooks:
+                raise ValueError(f"{host.name} 配置的 hooks.events 必须是 JSON 对象，不能覆盖原有的 {type(events).__name__}")
+            events = hooks["events"] = {}
+        return events
     return hooks
 
 
@@ -287,7 +310,7 @@ def install(harness: str = "zcode", scope: str = "user", workspace: str | None =
     else:
         target = ensure_copy() if copy_app else source_hook()
     path = config_path(host.id, scope, workspace)
-    data = _load(path)
+    data = _load(path, strict=True)
     groups = _groups_of(data, host, create=True)
     assert groups is not None
     _remove_ours(groups, host)
@@ -359,7 +382,8 @@ def status(workspace: str | None = None) -> list[dict]:
             groups = _groups_of(data, host)
             events = sorted(host.canonical(key) for key, lst in (groups or {}).items()
                             if isinstance(lst, list) and any(_ours_in(g, host) for g in lst))
-            enabled = (bool(data.get("hooks", {}).get("enabled")) if host.family == "zcode"
+            hooks = data.get("hooks")
+            enabled = (isinstance(hooks, dict) and bool(hooks.get("enabled")) if host.family == "zcode"
                        else (not data.get("disableAllHooks", False) if host.family == "copilot" else bool(groups)))
             out.append({"harness": host.id, "name": host.name, "scope": scope, "config": str(path), "exists": path.exists(),
                         "enabled": enabled, "events": events, "installed": bool(events)})

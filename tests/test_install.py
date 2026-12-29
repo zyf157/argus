@@ -64,6 +64,38 @@ class InstallTests(TempHome):
         self.assertEqual(sum("argus" in json.dumps(g).lower() for g in pre), 1)
         self.assertTrue(self.paths[key].with_suffix(".json.argus-backup").exists())   # 写入前备份
 
+    def test_install_fails_on_an_unreadable_or_invalid_config_without_changing_its_bytes(self):
+        path = self.paths[("zcode", "user")]
+        original = '{"model":"keep", 不是合法 JSON\n'.encode("utf-8")
+        path.write_bytes(original)
+        with self.assertRaises(ValueError):
+            install.install("zcode", "user")
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(path.with_suffix(".json.argus-backup").exists())       # 没读清楚就不能备份后重写
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            with self.assertRaises(OSError):
+                install.install("zcode", "user")
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_install_does_not_replace_hooks_or_events_that_have_the_wrong_type(self):
+        path = self.paths[("zcode", "user")]
+        for data in ({"hooks": ["not", "an", "object"]}, {"hooks": {"events": ["not", "an", "object"]}}, ["not", "an", "object"]):
+            with self.subTest(data=data):
+                original = json.dumps(data).encode("utf-8")
+                path.write_bytes(original)
+                with self.assertRaises(ValueError):
+                    install.install("zcode", "user")
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_status_tolerates_a_broken_config(self):
+        path = self.paths[("zcode", "user")]
+        for original in (b"{not json", b'{"hooks": []}', b'{"hooks": {"events": []}}'):
+            with self.subTest(original=original):
+                path.write_bytes(original)
+                rows = {(r["harness"], r["scope"]): r for r in install.status(self.ws)}
+                self.assertTrue(rows[("zcode", "user")]["exists"])
+                self.assertFalse(rows[("zcode", "user")]["installed"])
+
     def test_install_is_idempotent(self):
         install.install("zcode", "user")
         install.install("zcode", "user")
@@ -270,6 +302,9 @@ class DefaultWorkspaceTests(TempHome):
         patcher = mock.patch.object(install.Path, "cwd", return_value=self.sub)
         patcher.start()
         self.addCleanup(patcher.stop)
+        home = mock.patch.object(install.Path, "home", return_value=self.home)   # 向上搜索不能越出沙盒、碰到真实用户配置
+        home.start()
+        self.addCleanup(home.stop)
         env = mock.patch.dict("os.environ", {}, clear=False)
         env.start()
         self.addCleanup(env.stop)
@@ -290,6 +325,21 @@ class DefaultWorkspaceTests(TempHome):
             (folder / ".zcode").mkdir()
             (folder / ".zcode" / "config.json").write_text("{}", encoding="utf-8")
         self.assertEqual(install.default_workspace(), self.root)
+
+    def test_walks_up_to_the_current_hosts_workspace_file(self):
+        claude = argus_hosts.get("claude")
+        (self.root / ".claude").mkdir()
+        (self.root / ".claude" / "settings.json").write_text("{}", encoding="utf-8")
+        (self.sub / ".zcode").mkdir()
+        (self.sub / ".zcode" / "config.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(install.default_workspace(host=claude), self.root)        # 别的宿主的配置不能抢先把子目录当成根
+        self.assertEqual(install.default_workspace(), self.sub)
+
+    def test_first_install_uses_the_nearest_git_root_before_environment_fallback(self):
+        import os
+        (self.root / ".git").mkdir()
+        os.environ["ZCODE_PROJECT_DIR"] = str(self.home / "elsewhere")
+        self.assertEqual(install.default_workspace(host=argus_hosts.get("claude")), self.root)
 
     def test_falls_back_to_host_environment_then_cwd(self):
         import os

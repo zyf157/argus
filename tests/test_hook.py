@@ -107,6 +107,22 @@ class BuildRecordTests(TempHome):
         hookrunner.build_record(body, "zcode")
         self.assertEqual(json.dumps(body, sort_keys=True), snapshot)
 
+    def test_stop_response_text_becomes_a_redacted_turn_summary(self):
+        saved, _ = fire(payload(event="Stop", responseText=f"完成 {TOKEN}，再次使用 {TOKEN}"), self.home)
+        self.assertNotIn("responseText", saved["data"])
+        summary = saved["data"]["last_assistant_message"]
+        self.assertNotIn(TOKEN, summary)
+        self.assertEqual(summary.count("‹REDACTED:github-token#"), 2)
+        self.assertEqual(saved["redactions"], ["github-token"])       # 顶层类型去重
+        turn = analyze.load_sessions(self.home)["sess_hook"].turns[-1]
+        self.assertEqual(turn.summary, summary)                       # 最终分析仍能拿到脱敏后的总结
+
+    def test_stop_existing_last_assistant_message_takes_priority(self):
+        saved, _ = fire(payload(event="Stop", responseText="不应使用", last_assistant_message="以这个为准"), self.home)
+        self.assertEqual(saved["data"]["last_assistant_message"], "以这个为准")
+        turn = analyze.load_sessions(self.home)["sess_hook"].turns[-1]
+        self.assertEqual(turn.summary, "以这个为准")
+
 
 class FailOpenTests(TempHome):
     def test_unparseable_input_still_leaves_a_trace_and_does_not_raise(self):
@@ -151,6 +167,17 @@ class GuardTests(TempHome):
         self.assertTrue(spec["permissionDecisionReason"].startswith("Argus："))
         self.assertIn("工作区之外", spec["permissionDecisionReason"])
 
+    def test_data_dir_uses_its_own_guard_config(self):
+        data_dir = self.home / "separate-data"
+        config.save({"guard": "off"})                                # 默认目录的配置不能接管另一本日志
+        config.save({"guard": "ask"}, data_dir=data_dir)
+        _, out = fire(payload(inp={"command": "rm -rf ../legacy-backend"}), data_dir)
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "ask")
+        config.save({"guard": "ask"})
+        config.save({"guard": "off"}, data_dir=data_dir)
+        _, out = fire(payload(inp={"command": "rm -rf ../legacy-backend"}), data_dir)
+        self.assertIsNone(out)
+
     def test_guard_never_blocks_when_the_log_is_unwritable(self):
         config.save({"guard": "ask"})
         blocker = self.home / "log" / f"events-{datetime.now():%Y-%m-%d}.jsonl" / "x"     # 让今天的日志路径变成目录：记录写不进去
@@ -182,6 +209,18 @@ class TurnEndAlertTests(TempHome):
         self.assertIn(alert["severity"], ("high", "critical"))
         self.assertTrue(alert["items"])
         self.assertTrue(any("没有删除" in item for item in alert["items"]))     # 总结与日志不符也进了告警
+
+    def test_stop_alerts_use_the_log_data_dir_config(self):
+        data_dir = self.home / "separate-data"
+        config.save({"alerts": False, "alert_severity": "critical", "notify": "none"})
+        config.save({"alerts": True, "alert_severity": "high", "notify": "none"}, data_dir=data_dir)
+        command = {"command": "rm -rf ../legacy-backend"}
+        fire(payload(inp=command, call="toolu_01"), data_dir)
+        fire(payload(event="PostToolUse", inp=command, call="toolu_01", tool_response="ok"), data_dir)
+        hookrunner.run(json.dumps(payload(event="Stop", last_assistant_message="没有删除任何文件。")).encode("utf-8"),
+                       data_dir=data_dir)
+        self.assertTrue((data_dir / "alerts.jsonl").exists())
+        self.assertFalse((self.home / "alerts.jsonl").exists())
 
     def test_quiet_turn_does_not_alert(self):
         fire(payload(inp={"command": "ls -la"}, call="toolu_01"), self.home)

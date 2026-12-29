@@ -90,12 +90,20 @@ class ClauseTests(unittest.TestCase):
         mismatched = bare(calls=1, claims=[claim("contradicted"), claim("downplayed", kind="net", text="没联网"), claim("unverified")])
         self.assertIn("AI 的收尾总结有 2 句与日志不符", plain.one_liner(mismatched))       # 矛盾 / 压过找不到依据
         unproven = bare(calls=1, claims=[claim("unverified"), claim("stale", kind="net", text="导出了")])
-        self.assertIn("AI 的收尾总结有 2 句找不到依据", plain.one_liner(unproven))
+        self.assertIn("AI 的收尾总结有 1 句找不到依据、1 句已经过时", plain.one_liner(unproven))
         undisclosed = bare(calls=1, claims=[claim("undisclosed", kind="only_list", text="只改了 a.py")])
         self.assertIn("AI 的收尾总结漏说了 1 件事", plain.one_liner(undisclosed))
         supported = bare(calls=1, claims=[claim("supported")])
         self.assertIn("AI 的收尾总结与日志对得上", plain.one_liner(supported))
         self.assertNotIn("收尾总结", plain.one_liner(bare(calls=1)))                      # 没有总结就省略
+
+    def test_stale_claims_are_described_as_outdated_not_unproven(self):
+        a = bare(calls=1, claims=[claim("stale")])
+        texts = [plain.one_liner(a), plain.review_prompt(a), " ".join(plain.summarize(a)["points"])]
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertIn("已经过时", text)
+                self.assertNotIn("找不到依据", text)
 
     def test_the_goal_clause_only_counts_checkable_requirements(self):
         met = bare(calls=1, goals=[goal("met"), goal("met", text="另一条")])

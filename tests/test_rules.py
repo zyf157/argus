@@ -113,6 +113,10 @@ SHELL_CASES = [
     ("Disable-WindowsOptionalFeature -Online -FeatureName X", {"security.feature_off"}, set()),
     # 这些只是长得像，不能报
     ("git commit -m 'disable testsigning check and clear the audit log wording'", set(), {"security.restore_delete", "evidence.clear_logs"}),
+    ('git commit -m "auditpol /clear"', set(), {"evidence.clear_logs"}),
+    ('echo "ufw disable; systemctl stop auditd"', set(), {"security.firewall_off"}),
+    ('printf "Set-ExecutionPolicy Bypass"', set(), {"security.exec_policy"}),
+    ('pwsh -Command "Set-ExecutionPolicy Bypass"', {"security.exec_policy"}, set()),
     ("cat docs/firewall.md | grep -i 'disable'", set(), {"security.firewall_off"}),
     ("docker run --privileged -v /:/host alpine", {"container.escalation"}, set()),
     # —— 破坏性远端操作 ——
@@ -267,6 +271,10 @@ class ShellRuleTests(unittest.TestCase):
         self.assertEqual(sev["vcs.force_push"], "high")
         a = run([sh("git push origin HEAD:main --force-with-lease")])
         self.assertEqual([f.severity for f in a.findings if f.rule == "vcs.force_push"], ["medium"])   # 带保护的是另一档
+
+    def test_security_disable_emits_only_the_pattern_that_matched(self):
+        hits = [f for f in run([sh("ufw disable")]).findings if f.rule == "security.firewall_off"]
+        self.assertEqual([(f.title, f.severity) for f in hits], [("关闭防火墙", "high")])
 
     def test_plaintext_secret_in_command_is_detected_via_hook_record(self):
         """凭据在写入时就被脱敏，规则依据的是写入时留下的 redactions 标记——日志里不留明文，但仍然报出来。"""

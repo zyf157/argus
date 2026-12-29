@@ -16,6 +16,7 @@ DEFAULTS: dict = {
     "notify": "auto",           # auto | toast | beep | none
     "dashboard_port": 8787,
     "skip_hosts": [],           # 一键开始时不自动接入的宿主（卸载过一次就记在这里；显式 install 会把它移出来）
+    "custom_rules": [],         # 本地自定义规则；结构和匹配条件由 policy.validate 严格校验
 }
 
 SEVERITY_ORDER = ["info", "low", "medium", "high", "critical"]
@@ -34,16 +35,24 @@ def config_path(data_dir=None) -> Path:
     return (Path(data_dir) if data_dir else paths.data_dir()) / "config.json"
 
 
-def load(data_dir=None) -> dict:
+def load(data_dir=None, *, strict: bool = False) -> dict:
+    """读取配置。strict=True 时只有文件不存在能回退默认值；坏 JSON、不可读和顶层非对象都报错。"""
     cfg = dict(DEFAULTS)
     path = config_path(data_dir)
     try:
         with open(path, encoding="utf-8") as f:
             user = json.load(f)
-        if isinstance(user, dict):
-            cfg.update({k: v for k, v in user.items() if k in DEFAULTS})
-    except (OSError, ValueError):
-        pass
+    except FileNotFoundError:
+        return cfg
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"配置文件 {path} 读取失败：{exc}") from exc
+        return cfg
+    if not isinstance(user, dict):
+        if strict:
+            raise ValueError(f"配置文件 {path} 格式不对：顶层必须是 JSON 对象")
+        return cfg
+    cfg.update({k: v for k, v in user.items() if k in DEFAULTS})
     return cfg
 
 

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib.metadata as metadata
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -98,6 +100,47 @@ class VersionMentionsTests(unittest.TestCase):
         self.assertIn(f"当前版本 {__version__}", readme)
         self.assertIn(f"argus-{__version__}-windows-x64.zip", readme)
         self.assertIn(f"argus-{__version__}-macos-arm64.zip", readme)
+
+
+SH = shutil.which("sh") or shutil.which("bash")
+
+
+@unittest.skipUnless(SH, "需要 POSIX shell")
+class ShellLauncherTests(unittest.TestCase):
+    """启动器只用临时目录里的假解释器：验证参数怎么传，不启动 Argus、不读真实宿主配置。"""
+
+    @staticmethod
+    def executable(path: Path, body: str) -> None:
+        path.write_text("#!/usr/bin/env sh\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    def run_launcher(self, env: dict, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([SH, str(ROOT / "argus.sh"), *args], capture_output=True, text=True,
+                              encoding="utf-8", env=env, timeout=30)
+
+    def test_automatic_py_selection_passes_dash_3_as_an_argument(self):
+        with tempfile.TemporaryDirectory(prefix="argus-launcher-") as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            for name in ("python", "python3"):
+                self.executable(bin_dir / name, "exit 1")                    # 前两个候选不可用，必须继续试 py
+            self.executable(bin_dir / "py", "printf '%s\\n' \"$@\"")
+            env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+            env.pop("PYTHON", None)
+            result = self.run_launcher(env, "list")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["-3", "-X", "utf8", "-m", "argus", "list"])
+
+    def test_explicit_python_path_may_contain_spaces(self):
+        with tempfile.TemporaryDirectory(prefix="argus-launcher-") as tmp:
+            runtime = Path(tmp) / "Python Runtime"
+            runtime.mkdir()
+            python = runtime / "python 3"
+            self.executable(python, "printf '%s\\n' \"$@\"")
+            env = dict(os.environ, PYTHON=str(python))
+            result = self.run_launcher(env, "report", "session id")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["-X", "utf8", "-m", "argus", "report", "session id"])
 
 
 if __name__ == "__main__":

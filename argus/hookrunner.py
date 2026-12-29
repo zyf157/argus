@@ -84,6 +84,8 @@ def normalize(payload: dict, event: str | None = None) -> tuple[dict, str]:
             data[snake] = data[camel]
     name = event or str(data.get("hook_event_name") or data.get("event") or "")
     event_name = _event_name(name)
+    if event_name == "Stop" and "responseText" in data and "last_assistant_message" not in data:
+        data["last_assistant_message"] = data["responseText"]
     if "tool_name" not in data:
         for key in ("tool", "name"):
             if isinstance(data.get(key), str) and data[key]:
@@ -167,7 +169,7 @@ def run(raw: bytes, env: dict | None = None, data_dir=None, received_at: str | N
 
 
 def _guard(record: dict, log: store.AuditLog) -> str | None:
-    mode = config.load().get("guard", "off")
+    mode = config.load(log.data_dir).get("guard", "off")
     if mode not in ("ask", "deny"):
         return None
     from argus.guard import evaluate
@@ -182,11 +184,12 @@ def _guard(record: dict, log: store.AuditLog) -> str | None:
 
 
 def _turn_end(record: dict, log: store.AuditLog) -> None:
-    if not config.load().get("alerts", True):
+    cfg = config.load(log.data_dir)
+    if not cfg.get("alerts", True):
         return
     from argus.alerts import on_turn_end
 
-    on_turn_end(record, log)
+    on_turn_end(record, log, cfg)
 
 
 def main(argv: list[str] | None = None) -> int:

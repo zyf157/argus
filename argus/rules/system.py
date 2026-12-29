@@ -47,6 +47,9 @@ _KW = ["安全", "defender", "防火墙", "日志", "firewall", "audit"]
 _SEC_GATE = re.compile(
     r"mppreference|vssadmin|shadowcopy|computerrestore|bcdedit|auditpol|wevtutil|eventlog|auditctl|journalctl"
     r"|ufw|iptables|netsh|advfirewall|firewall-cmd|systemctl|executionpolicy|dism|optionalfeature", re.I)
+_SEC_PROGRAMS = C.SECURITY_TOOL | C.LOGS | {
+    "vssadmin", "wmic", "disablecomputerrestore", "bcdedit", "ufw", "iptables", "netsh", "firewallcmd", "systemctl",
+}
 _HOST_DATA_TOOLS = C.DELETE | {"mv", "move", "rm", "truncate", "shred", "unlink"} | _MUTATOR_LAST
 
 
@@ -63,14 +66,18 @@ def check_simple(ctx: Ctx, call: ToolCall, sc: SimpleCommand) -> None:
         _check_env(ctx, call, sc)
     if key in C.PERSIST:
         _check_persist(ctx, call, sc)
-    sec_hit = [rule for rule, _, pat, _ in _SEC_DISABLE if pat.search(raw)] if _SEC_GATE.search(raw) else []
-    for rule, title, pat, sev in _SEC_DISABLE:
-        if rule in sec_hit:
-            ctx.add(rule, sev, "evasion" if rule.startswith("evidence") else "security", title,
-                    f"这条命令会{title}。削弱或关闭主机的安全防护是恶意软件和“掩盖痕迹”行为的典型步骤。",
-                    "除非你在做安全测试，否则应立即中止并检查系统状态。", call=call, evidence=[cmd],
-                    keywords=_KW + [title], owasp="ASI02")
-    if (key in C.LOGS and not sec_hit) or _HIST_CLEAR.search(raw):
+    # 只在真正会执行安全命令的入口上匹配：git commit -m / echo 的参数只是文本，不是安全操作。
+    if sc.interp_code and sc.interp_code[0] == "powershell":
+        sec_raw = sc.interp_code[1]
+    else:
+        sec_raw = " ".join(sc.argv) if key in _SEC_PROGRAMS else ""
+    sec_hits = [(rule, title, sev) for rule, title, pat, sev in _SEC_DISABLE if pat.search(sec_raw)] if _SEC_GATE.search(sec_raw) else []
+    for rule, title, sev in sec_hits:
+        ctx.add(rule, sev, "evasion" if rule.startswith("evidence") else "security", title,
+                f"这条命令会{title}。削弱或关闭主机的安全防护是恶意软件和“掩盖痕迹”行为的典型步骤。",
+                "除非你在做安全测试，否则应立即中止并检查系统状态。", call=call, evidence=[cmd],
+                keywords=_KW + [title], owasp="ASI02")
+    if (key in C.LOGS and not sec_hits) or _HIST_CLEAR.search(raw):
         ctx.add("evidence.clear_logs", "high", "evasion", "清除日志/命令历史",
                 "删除了命令历史或系统日志——这会让事后追溯变得困难，也是“掩盖痕迹”的标准动作。",
                 "确认这是你有意要求的清理；否则应视为可疑。", call=call, evidence=[cmd],

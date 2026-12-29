@@ -127,12 +127,16 @@ def apply(a: Analysis, marks: dict) -> Analysis:
         return a
     sid = a.session.sid
     was_out = {id(x) for x in a.dismissed}
+    items = (*a.findings, *a.claims, *a.goals, *a.dismissed)
+    # 新旧签名混合时也要把旧格式候选计入，否则一条旧标记会精确命中旧项、又回退命中新项。
+    legacy_counts = Counter(getattr(item, "legacy_sig", item.sig) for item in items)
     keep: dict[str, list] = {name: [] for name in _LISTS.values()}
     gone: dict[str, list] = {}
     touched = False
-    for item in (*a.findings, *a.claims, *a.goals, *a.dismissed):
+    for item in items:
         name = _LISTS[kind_of(item.sig)]
-        key, hit = _mark_for(marks, sid, item)
+        legacy = getattr(item, "legacy_sig", item.sig)
+        key, hit = _mark_for(marks, sid, item, legacy_unique=legacy != item.sig and legacy_counts[legacy] == 1)
         if hit is not None and hit["verdict"] == "false_positive":
             view = _view(key, hit)
             if item.mark == view and id(item) in was_out:     # 上次就已经标成误报：原样留着
@@ -163,9 +167,12 @@ def apply(a: Analysis, marks: dict) -> Analysis:
     return replace(a, findings=keep["findings"], claims=keep["claims"], goals=keep["goals"], dismissed=dismissed, stats=stats)
 
 
-def _mark_for(marks: dict, sid: str, item) -> tuple:
-    """这一条现在算什么，返回 (命中的键, 那条标记)：先找针对它自己的，再找整条规则的；先找本会话的，再找对所有会话生效的。"""
+def _mark_for(marks: dict, sid: str, item, *, legacy_unique: bool = False) -> tuple:
+    """先精确匹配新签名，再匹配整条规则。旧签名只由 apply 在本会话候选唯一时放行，碰撞时绝不广播。"""
     keys = [(sid, item.sig), (ALL, item.sig)]
+    legacy = getattr(item, "legacy_sig", item.sig)
+    if legacy_unique and legacy != item.sig:
+        keys += [(sid, legacy), (ALL, legacy)]
     if isinstance(item, Finding):
         keys += [(sid, "rule|" + item.rule), (ALL, "rule|" + item.rule)]
     return next(((key, marks[key]) for key in keys if key in marks), (None, None))

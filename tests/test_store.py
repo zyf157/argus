@@ -76,6 +76,26 @@ class StoreChainTests(TempHome):
         self.assertTrue(v.ok, v.errors)
         self.assertEqual((v.count, v.head_seq, v.head_hash), (3, 3, rec["hash"]))
 
+    def test_complete_record_without_final_newline_is_the_head_not_a_recovery(self):
+        """完整 JSON 记录只是少了末尾换行：它是链头，不应被当成崩溃残行。"""
+        log = AuditLog(self.home)
+        log.append(body(1))
+        second = log.append(body(2))
+        path = log.event_files()[0]
+        raw = path.read_bytes()
+        self.assertTrue(raw.endswith(b"\n"))
+        path.write_bytes(raw[:-1])
+        self.assertEqual([r["seq"] for r in log.read_all()], [1, 2])
+        self.assertEqual(log.head(), (2, second["hash"]))
+        third = log.append(body(3))
+        self.assertEqual((third["seq"], third["prev"]), (3, second["hash"]))
+        records = log.read_all()
+        self.assertEqual([r["seq"] for r in records], [1, 2, 3])
+        self.assertNotIn("log.recovered", [r["event"] for r in records])
+        v = log.verify(records)
+        self.assertTrue(v.ok, v.errors)
+        self.assertEqual((v.count, v.head_seq, v.head_hash), (3, 3, third["hash"]))
+
     def test_recovery_record_is_not_a_host_event(self):
         from argus.events import build_sessions, from_records
         log = AuditLog(self.home)
@@ -100,6 +120,37 @@ class StoreChainTests(TempHome):
         self.assertEqual(lines[2].count('"log.recovered"'), 1)
         path.write_text("\n".join(lines[:2] + lines[3:]) + "\n", encoding="utf-8")   # 抹掉恢复记录
         v = log.verify()
+        self.assertFalse(v.ok)
+        self.assertTrue(any("无法解析" in e for e in v.errors), v.errors)
+
+    def test_recovery_rejects_a_torn_line_with_changed_content(self):
+        """恢复记录只解释它实际核对过的残行；等长篡改也不能借恢复记录逃过校验。"""
+        log = AuditLog(self.home)
+        log.append(body(1))
+        path = log.event_files()[0]
+        with open(path, "ab") as f:
+            f.write(b'{"seq": 2, "event": "PreToolUse", "data": {"tool_na')
+        log.append(body(2))
+        self.assertTrue(log.verify().ok)
+        lines = path.read_bytes().splitlines()
+        lines[1] = lines[1].replace(b'"tool_na', b'"tool_nb')
+        path.write_bytes(b"\n".join(lines) + b"\n")
+        v = AuditLog(self.home).verify()
+        self.assertFalse(v.ok)
+        self.assertTrue(any("无法解析" in e for e in v.errors), v.errors)
+
+    def test_recovery_rejects_a_torn_line_with_changed_length(self):
+        """dropped_bytes 也属于恢复证据，残行增加内容后不得再通过。"""
+        log = AuditLog(self.home)
+        log.append(body(1))
+        path = log.event_files()[0]
+        with open(path, "ab") as f:
+            f.write(b'{"seq": 2, "broken')
+        log.append(body(2))
+        lines = path.read_bytes().splitlines()
+        lines[1] += b"X"
+        path.write_bytes(b"\n".join(lines) + b"\n")
+        v = AuditLog(self.home).verify()
         self.assertFalse(v.ok)
         self.assertTrue(any("无法解析" in e for e in v.errors), v.errors)
 

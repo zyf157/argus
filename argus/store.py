@@ -57,11 +57,16 @@ RECOVERY_EVENT = "log.recovered"
 
 
 def _explained_by_recovery(lines: list[bytes], index: int) -> bool:
-    """第 index 行（从 1 数）解析失败时，看它的下一行是不是写入方留下的恢复记录。"""
+    """第 index 行（从 1 数）解析失败时，核对下一行恢复记录是否为这段残行所留。"""
     if index >= len(lines):
         return False
+    raw = lines[index - 1]
     try:
-        return json.loads(lines[index].decode("utf-8")).get("event") == RECOVERY_EVENT
+        rec = json.loads(lines[index].decode("utf-8"))
+        data = rec.get("data")
+        return (rec.get("event") == RECOVERY_EVENT and isinstance(data, dict)
+                and type(data.get("dropped_bytes")) is int and data["dropped_bytes"] == len(raw)
+                and data.get("dropped_sha256") == hashlib.sha256(raw).hexdigest())
     except (ValueError, UnicodeDecodeError, AttributeError):
         return False
 
@@ -275,8 +280,14 @@ class AuditLog:
                 probe.seek(size - 1)
                 if probe.read(1) == b"\n":
                     return None
-                probe.seek(max(0, size - 1_048_576))
-                return probe.read().split(b"\n")[-1]
+                start = max(0, size - 1_048_576)
+                probe.seek(start)
+                data = probe.read()
+                if start and b"\n" not in data:
+                    probe.seek(0)                   # 一条完整记录也可能大于读取窗口
+                    data = probe.read()
+                tail = data.split(b"\n")[-1]
+                return None if _parse_tail(tail) is not None else tail
         except OSError:
             return None
 
@@ -315,7 +326,7 @@ class AuditLog:
 
     @staticmethod
     def _tail_lines(path: Path, want: int = 8):
-        """文件末尾最后几行完整的行（从最后一行往前）；没写完的残行不算。
+        """文件末尾最后几行完整的行（从最后一行往前）；完整但无末尾换行的记录也算，残行不算。
         一行可能比一次读的窗口还大（比如一次写入整个文件的那条记录）：窗口里找不到完整的行就放大了再读，
         读到文件开头为止。不然 head() 会以为这个文件里没有记录、退到前一天的文件去取链头，序号就从小重新来一遍（链分叉）。"""
         size = path.stat().st_size
@@ -330,7 +341,11 @@ class AuditLog:
                 cut = data.find(b"\n")
                 if start and cut >= 0:
                     data = data[cut + 1:]                 # 第一段是从某一行的中间开始的：不是完整的一行
-                lines = [raw for raw in data.split(b"\n")[:-1] if raw.strip()]   # 最后一段：要么为空，要么是没写完的残行
+                parts = data.split(b"\n")
+                tail = parts.pop()
+                lines = [raw for raw in parts if raw.strip()]
+                if tail.strip() and _parse_tail(tail) is not None:
+                    lines.append(tail)               # 完整记录只是少了末尾换行，仍然是链头
                 if start == 0 or (cut >= 0 and len(lines) >= want):
                     break
                 window *= 4

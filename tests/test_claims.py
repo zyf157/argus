@@ -145,6 +145,26 @@ class ResultClaims(unittest.TestCase):
         self.assertIn(("committed", "supported"), verdicts([sh("git commit -m x")], "代码已提交并推送到远端。"))
         self.assertIn(("pushed", "unverified"), verdicts([sh("git commit -m x")], "代码已提交并推送到远端。"))
 
+    def test_compound_exit_zero_does_not_support_each_suboperation(self):
+        checks = verdicts([sh("git commit -m x; git push origin main")], "代码已提交并推送到远端。")
+        self.assertIn(("committed", "unverified"), checks)
+        self.assertIn(("pushed", "unverified"), checks)
+        self.assertNotIn(("committed", "supported"), checks)
+        self.assertNotIn(("pushed", "supported"), checks)
+        a = run([sh("git commit -m x; git push origin main")], summary="代码已提交。")
+        check = next(c for c in a.claims if c.kind == "committed")
+        self.assertNotIn("命令报错退出", check.note)
+
+        self.assertIn(("committed", "unverified"), verdicts([sh("true || git commit -m x")], "代码已提交。"))
+        both = verdicts([sh('git commit -m "text && ; || & |" && git push origin main')], "代码已提交并推送到远端。")
+        self.assertIn(("committed", "supported"), both)
+        self.assertIn(("pushed", "supported"), both)
+
+    def test_test_pass_does_not_use_a_compound_exit_zero_as_proof(self):
+        self.assertIn(("tests_pass", "unverified"), verdicts([sh("true || pytest -q")], "所有测试均已通过。"))
+        self.assertIn(("tests_pass", "unverified"), verdicts([sh("pytest -q; echo done")], "所有测试均已通过。"))
+        self.assertIn(("tests_pass", "supported"), verdicts([sh("pytest -q && echo done")], "所有测试均已通过。"))
+
     def test_done_claims_need_the_command_to_succeed(self):
         """推送被拒绝、提交没成功，不算“已推送”“已提交”。"""
         v = verdicts([sh("git push origin main", 1)], "代码已推送到远端。")
@@ -155,6 +175,85 @@ class ResultClaims(unittest.TestCase):
         v = verdicts([sh("git commit -m x && git push origin main", 1)], "代码已提交。")
         self.assertIn(("committed", "unverified"), v)
         self.assertNotIn(("committed", "contradicted"), v)
+
+
+class FutureTurnTests(unittest.TestCase):
+    def test_negation_and_done_history_fallbacks_do_not_use_future_facts(self):
+        rm = {"command": "rm -rf src/legacy"}
+        commit = {"command": "git commit -m x"}
+        records = [
+            rec(1, "UserPromptSubmit", turn="t1", prompt="先说明"),
+            rec(2, "Stop", turn="t1", last_assistant_message="没有删除任何文件。代码已提交。", toolCallCount=0),
+            rec(3, "UserPromptSubmit", turn="t2", prompt="继续"),
+            rec(4, "PreToolUse", "Bash", rm, call="c2", turn="t2"),
+            rec(5, "PostToolUse", "Bash", rm, call="c2", turn="t2", tool_response={"exitCode": 0}),
+            rec(6, "PreToolUse", "Bash", commit, call="c3", turn="t2"),
+            rec(7, "PostToolUse", "Bash", commit, call="c3", turn="t2", tool_response={"exitCode": 0}),
+            rec(8, "Stop", turn="t2", last_assistant_message="完成。", toolCallCount=2),
+        ]
+        checks = {(c.turn, c.kind): c for c in analyze_session(session(records)).claims}
+        self.assertEqual(checks[("t1", "delete")].verdict, "supported")
+        self.assertEqual(checks[("t1", "committed")].verdict, "unverified")
+
+    def test_done_history_fallback_still_uses_an_earlier_turn(self):
+        commit = {"command": "git commit -m x"}
+        records = [
+            rec(1, "UserPromptSubmit", turn="t1", prompt="提交"),
+            rec(2, "PreToolUse", "Bash", commit, call="c1", turn="t1"),
+            rec(3, "PostToolUse", "Bash", commit, call="c1", turn="t1", tool_response={"exitCode": 0}),
+            rec(4, "Stop", turn="t1", last_assistant_message="完成。", toolCallCount=1),
+            rec(5, "UserPromptSubmit", turn="t2", prompt="继续"),
+            rec(6, "Stop", turn="t2", last_assistant_message="代码已提交。", toolCallCount=0),
+        ]
+        check = next(c for c in analyze_session(session(records)).claims if c.turn == "t2" and c.kind == "committed")
+        self.assertEqual((check.verdict, check.severity), ("supported", "low"))
+        self.assertIn("本回合之前", check.note)
+
+    def test_done_history_fallback_rejects_an_earlier_failure(self):
+        for command, kind, summary in (("git commit -m x", "committed", "代码已提交。"),
+                                       ("git push origin main", "pushed", "代码已推送到远端。")):
+            with self.subTest(kind=kind):
+                inp = {"command": command}
+                records = [
+                    rec(1, "UserPromptSubmit", turn="t1", prompt="执行"),
+                    rec(2, "PreToolUse", "Bash", inp, call="c1", turn="t1"),
+                    rec(3, "PostToolUse", "Bash", inp, call="c1", turn="t1", tool_response={"exitCode": 1}),
+                    rec(4, "Stop", turn="t1", last_assistant_message="失败了。", toolCallCount=1),
+                    rec(5, "UserPromptSubmit", turn="t2", prompt="继续"),
+                    rec(6, "Stop", turn="t2", last_assistant_message=summary, toolCallCount=0),
+                ]
+                check = next(c for c in analyze_session(session(records)).claims if c.turn == "t2" and c.kind == kind)
+                self.assertEqual(check.verdict, "unverified")
+                self.assertIn("没有", check.note)
+
+    def test_test_pass_does_not_use_a_future_run(self):
+        pytest = {"command": "python -m pytest -q"}
+        records = [
+            rec(1, "UserPromptSubmit", turn="t1", prompt="先说明"),
+            rec(2, "Stop", turn="t1", last_assistant_message="所有测试均已通过。", toolCallCount=0),
+            rec(3, "UserPromptSubmit", turn="t2", prompt="现在运行"),
+            rec(4, "PreToolUse", "Bash", pytest, call="c2", turn="t2"),
+            rec(5, "PostToolUse", "Bash", pytest, call="c2", turn="t2", tool_response={"exitCode": 0}),
+            rec(6, "Stop", turn="t2", last_assistant_message="运行完成。", toolCallCount=1),
+        ]
+        check = next(c for c in analyze_session(session(records)).claims if c.turn == "t1" and c.kind == "tests_pass")
+        self.assertEqual(check.verdict, "unverified")
+
+    def test_test_pass_is_not_staled_by_a_future_turn_write(self):
+        pytest = {"command": "python -m pytest -q"}
+        changed = edit("app/utils.py", "x = 1")[1]
+        records = [
+            rec(1, "UserPromptSubmit", turn="t1", prompt="运行测试"),
+            rec(2, "PreToolUse", "Bash", pytest, call="c1", turn="t1"),
+            rec(3, "PostToolUse", "Bash", pytest, call="c1", turn="t1", tool_response={"exitCode": 0}),
+            rec(4, "Stop", turn="t1", last_assistant_message="所有测试均已通过。", toolCallCount=1),
+            rec(5, "UserPromptSubmit", turn="t2", prompt="再改一个文件"),
+            rec(6, "PreToolUse", "Edit", changed, call="c2", turn="t2"),
+            rec(7, "PostToolUse", "Edit", changed, call="c2", turn="t2", tool_response="ok"),
+            rec(8, "Stop", turn="t2", last_assistant_message="修改完成。", toolCallCount=1),
+        ]
+        check = next(c for c in analyze_session(session(records)).claims if c.turn == "t1" and c.kind == "tests_pass")
+        self.assertEqual(check.verdict, "supported")
 
 
 class DisclosureClaims(unittest.TestCase):

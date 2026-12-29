@@ -484,12 +484,21 @@ class _QwenWork:
         try:
             con.execute("select id from session limit 1")                         # 表不在就放弃
             sessions = con.execute("select id, parent_id, directory, time_created from session order by time_created").fetchall()
-            # 每个会话的消息 / 片段各有几行、最后一行的行号、内容总长：变没变看这个
+            # 每个会话的消息 / 片段各有几行、最后一行的行号、内容总长，以及按 rowid 排序的数据摘要。
+            # 等长原位更新不会改变前三项，内容摘要才能保证这种更新也重新转换。
             stats: dict = defaultdict(dict)
             for table in ("message", "part"):
                 for sid, count, last, size in con.execute(
                         f"select session_id, count(*), max(rowid), sum(length(data)) from {table} group by session_id"):
                     stats[sid][table] = [count, last, size]
+                digests: dict = {}
+                for sid, data in con.execute(f"select session_id, data from {table} order by session_id, rowid"):
+                    digest = digests.setdefault(sid, hashlib.sha256())
+                    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data or b"")
+                    digest.update(len(raw).to_bytes(8, "big"))          # 保留行边界，避免相邻行拼接后撞成同一摘要
+                    digest.update(raw)
+                for sid, digest in digests.items():
+                    stats[sid][table].append(digest.hexdigest())
             plan = [(str(sid), [parent, directory, created, dict(stats[sid])], (sid, parent, directory, created))
                     for sid, parent, directory, created in sessions]
             pending = [item for item in plan if not _peek(f"qw:{db}#{item[0]}", item[1])]
@@ -568,10 +577,12 @@ class _QwenWork:
                         em.emit("PreToolUse", start, body, turn=tid, call=call, **common)
                         output = state.get("output")
                         text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
-                        if str(state.get("status") or "").lower() in _FAILED:
+                        status = str(state.get("status") or "").lower()
+                        if status in _FAILED:
                             em.emit("PostToolUseFailure", end, {"tool_name": tool, "tool_input": inp, "error": text}, turn=tid, call=call, **common)
-                        else:
+                        elif status == "completed":
                             em.emit("PostToolUse", end, {"tool_name": tool, "tool_input": inp, "tool_response": text}, turn=tid, call=call, **common)
+                        # running / pending / 未知状态只有 Pre：结果尚未明确，不能补一个成功的 Post。
                     elif p.get("type") == "text" and isinstance(p.get("text"), str) and p["text"].strip():
                         pending = (p["text"], ptc)
         if pending and turn:

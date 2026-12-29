@@ -150,6 +150,8 @@ Argus 把两段并进**同一个会话**：前几个回合标着“接入前历�
 | `start` | **一键开始**：检测本机的智能体 → 给能接入的注册 hook → 打开界面。不带参数运行 Argus 就是它；`--no-install` 只检测，`--no-dashboard` 不开界面。这台机器上没有能监视的智能体、日志里也没有记录时，不开空界面，改为告诉你接下来做什么 |
 | `agents` | 本机装了哪些 AI 智能体、各自是已接入（日志里真有记录才算）/ **已注册但还没有记录** / **已注册但被宿主拦着** / 可接入 / 只能读本地记录 / 无法监视，以及接入命令 |
 | `list` | 列出会话：任务名称、一句话结论、回合数、调用数、权限模式、风险、目标对照结果、自述核对结果、来源。筛选：`--search`、`--since / --until`、`--harness`、`--workspace`、`--min-severity`、`--limit`；`--hook-only` 只看独立采集的；`--json` 输出给脚本读 |
+| `check --shell <命令>` | 离线静态检查：同时应用内置与 `custom_rules`，显示发现和当前 guard 模式下的 would-be 决策；**不执行命令、不写审计日志**。支持 `--json`、`--data-dir` |
+| `digest` | 增量简报：`--since` 指定起点，`--since-last` 从检查点继续，只有 `--mark-seen` 才更新检查点；`--share` 只给匿名聚合数量与时间范围；支持 `--json`、`--hook-only`、`--data-dir` |
 | `report [会话]` | 一个会话的审计报告：**结论**、目标对照、自述核对、风险发现、改动清单与怎么撤回、回合小结、时间线。`会话` 可以写任务名称（如 `report 打开示例`）或会话 ID（`--format text\|md\|json`、`--all`、`-o 文件`） |
 | `alerts [会话]` | AI 每做完一轮时 Argus 发过的提醒，默认只列还没处理的、新的在前：`--done` 列已处理的，`--dismiss` 标为已处理、`--restore` 恢复（配合会话参数就只处理那个会话的），`--json` 给脚本读 |
 | `summary [会话…]` | **总结词**（见[总结词](#总结词)）：审计报告最后的那一句，是发给 AI、让它独立复核的提示词。默认最近有活动的主会话；点名几个就一行一个，写成`名称：句子`；`--copy` 放进剪贴板 |
@@ -163,7 +165,70 @@ Argus 把两段并进**同一个会话**：前几个回合标着“接入前历�
 | `config` | 查看或修改配置 |
 | `demo` | 回放演示会话（`--dashboard` 回放后打开界面） |
 
-任何命令出错时只打印一句“出错了：…”，详细的报错写在 `~/.argus/logs/` 里（最多留 20 份）；想看完整的调用过程，加 `--debug`。
+除 `check` 外，任何命令出错时只打印一句“出错了：…”，详细的报错写在 `~/.argus/logs/` 里（最多留 20 份）；想看完整的调用过程，加 `--debug`。`check` 为避免泄漏完整命令参数，非 debug 异常不写错误日志。
+
+## 本地自定义策略与离线检查
+
+在当前数据目录的 `config.json` 里增加 `custom_rules` 列表（默认是 `~/.argus/config.json`；命令带 `--data-dir` 时读那个目录的配置）。例如：
+
+```json
+{
+  "guard": "ask",
+  "custom_rules": [
+    {
+      "id": "prod_deploy",
+      "tools": ["Bash", "PowerShell"],
+      "command_contains": ["deploy", "--prod"],
+      "path_globs": [],
+      "severity": "high",
+      "title": "部署到生产环境",
+      "why": "生产变更需要人工确认。",
+      "advice": "确认目标环境与本次变更内容。"
+    },
+    {
+      "id": "secret_config",
+      "tools": ["Read", "Write", "Edit"],
+      "path_globs": ["secrets/*.json", "**/.env"],
+      "severity": "medium",
+      "title": "访问受保护的配置",
+      "why": "这个路径由本地策略保护。",
+      "advice": "确认这次访问确有必要。"
+    }
+  ]
+}
+```
+
+- `id` 以小写字母开头，只含小写字母、数字、下划线或连字符，最长 64 字，不能重复；发现以 `custom.<id>` 发射。
+- `tools`、`command_contains`、`path_globs` 至少要有一个非空。多个类别同时给出时，各类别都要满足：`tools` 任一工具名命中；`command_contains` 的所有字符串都出现（大小写不敏感）；`path_globs` 对工具输入的文件路径做 glob，任一路径、任一模式命中。
+- `severity` 为 `info / low / medium / high / critical`（省略时 `medium`）；`title / why / advice` 必填且非空。未知字段、错误类型、空匹配串都会给出指出具体字段的错误。**不支持任意正则表达式**。
+- 自定义发现和内置发现走同一个 `Finding/Ctx`：完整审计、报告、`guard.quick_findings` 和 guard 决策都包含它们；`plain` 没有专门文案时自然回退到这条规则自己的 `title / why / advice`。
+- `check / digest` 严格读取配置：文件不存在仍用默认值；文件已经存在但 JSON 损坏、不可读或顶层不是对象时清楚报错。hook 外层仍保持 fail-open，配置问题不会卡住工具调用。
+
+执行前可以先离线看结果：
+
+```bash
+python -m argus check --shell "deploy --prod"
+python -m argus check --shell "git push --force" --json --data-dir ./demo-data
+```
+
+`check` 只在内存里构造一次工具调用并做静态分析，**不会执行命令，也不会写审计日志**。输出包括内置与自定义发现、当前 `guard` 模式，以及该模式下这次调用的 would-be 决策（`allow / ask / deny`）；没有命中也会明确说明。非 debug 的意外异常也不会进入通用 `crash_log`，避免把完整 `--shell` 参数写进错误日志。
+
+## 增量简报与匿名摘要
+
+```bash
+python -m argus digest                                  # 首次：分析全部现有事件，不创建检查点
+python -m argus digest --mark-seen                     # 确认后：显式记录当前最新事件时间
+python -m argus digest --since-last                    # 之后：只分析检查点之后的新事件
+python -m argus digest --since "2026-01-02 15:30"     # 也可以显式指定起点
+python -m argus digest --since-last --share --json     # 只输出匿名聚合数量和时间范围
+```
+
+- **首次使用**：不带 `--since / --since-last` 时会分析当前全部事件。只看简报不会创建或更新检查点；确认看到哪里之后，显式加 `--mark-seen`，才把当前日志的显示时间和每会话事件游标写入当前数据目录的 `last-audit.json`。
+- **v2 检查点语义**：文件保存 `version: 2`、`display_time` 和 `cursors`（每会话已经见到的最大正数事件 `seq`），并保留同值的旧 `since` 字段供旧读取者使用。`--since-last` 对已有游标的会话优先排除 `seq <= cursor` 的事件，新会话完整保留；因此同毫秒追加的大 seq 事件不会丢，已见事件也不会重复。`display_time` 取所有事件时间戳的真正最大值，只用于显示、用量记录和兼容，不决定 v2 会话的增量边界，所以乱序时间不会挡住较大的新 seq。旧版只有 `since` 的文件仍可使用，按时间窗口兼容裁切。没有检查点会清楚报错，不会悄悄退回全量。
+- **不重复计数**：先按游标或显式时间裁切每个会话、重建工具调用和回合，再做完整分析；不是分析完整旧会话后简单过滤发现。pre 在边界前、post 在边界后时，整次旧调用都会排除，不会借 post-only 重建重复计数；原日志里确实没有 pre 的天然 post-only 缺口仍保留。裁切后保留会话标题、来源，以及适用的模型用量记录，并照常应用 `marks`。
+- **失败不推进**：日志读取、配置校验或任一会话分析失败时，即使指定了 `--mark-seen` 也不会更新检查点；`error / state_error / goal_error / ledger_error` 都视为失败。只有显式指定它才更新。文件通过同目录临时文件、`fsync` 和原子替换写入。
+- **匿名分享**：`--share` 的文本与 JSON 只包含聚合数量和时间范围，不含会话名称、ID、工作区、路径、命令、提示词或发现明细。普通 JSON 提供结构化 `totals / sessions`；share JSON 省略 `sessions`。普通文本可以列会话名称和一句结论。
+- `--hook-only` 只分析 hook 独立采集的事件；`--data-dir` 选择另一份日志及其配置、检查点。
 
 ## 报告怎么读
 
@@ -346,7 +411,8 @@ ZCode 自己记的模型请求用量（模型 · 档位 · 上下文长度 · �
 | 回合结束时的提醒 | `alerts.jsonl` |
 | 提醒的处理状态（消除 / 恢复） | `alerts-state.jsonl` |
 | 你的误报标记 | `marks.jsonl` |
-| 配置 | `config.json` |
+| 配置（含 `custom_rules`） | `config.json` |
+| 增量简报检查点（仅 `digest --mark-seen` 原子更新） | `last-audit.json` |
 | 智能体自己的记录的解析结果（加速用，删了会重建） | `cache/` |
 | 命令行出错时的详细报错（最多 20 份） | `logs/` |
 | 以脚本方式运行时，注册 hook 用的一份副本（工作区里的 AI 改不到） | `app/` |
@@ -438,6 +504,7 @@ Linux 或英特尔芯片的 Mac：拷整个项目目录，装 Python 3.10+ 后�
 | `alert_severity` | `high` | 达到哪个等级才提醒 |
 | `notify` | `auto` | `auto` / `toast`（Windows 桌面通知；macOS 通知中心；Linux 的 notify-send）/ `beep` / `none` |
 | `skip_hosts` | （空） | 一键开始时不自动接入的宿主。`uninstall` 会把那个宿主记进来，`install` 会把它移出去 |
+| `custom_rules` | `[]` | 本地自定义策略（规则 JSON 列表），结构见[本地自定义策略与离线检查](#本地自定义策略与离线检查)；通常直接编辑 JSON 更方便 |
 
 界面里能改的只有提醒相关的两项：“显示与设置”菜单里的**桌面通知**（`notify`）和**提醒等级**（`alert_severity`），走的是仪表盘的写接口（安全检查同误报标记）；这个接口也接受提醒开关（`alerts`），只是界面上没有为它放开关。其余的仍然用命令行改。配置跟着仪表盘正在看的数据目录走：`--data-dir` 指到别的目录时，界面读写的是那个目录里的 `config.json`——在演示界面里点一下开关，改的不会是你真实目录的设置。
 
@@ -485,7 +552,7 @@ Linux 或英特尔芯片的 Mac：拷整个项目目录，装 Python 3.10+ 后�
 python -X utf8 -m unittest discover -s tests
 ```
 
-583 个测试：日志哈希链与崩溃恢复（含日志写不进去时 hook 不崩）、脱敏（含误报样本与中文口令）、shell 解析、路径分类（含 macOS 的
+646 个测试：日志哈希链与崩溃恢复（含日志写不进去时 hook 不崩、完整记录缺换行、恢复残行被篡改）、脱敏（含误报样本与中文口令、带空格引号口令）、shell 解析、路径分类（含 macOS 的
 用户临时目录、`/private/` 写法、显示路径的分隔符、哪种写法的绝对路径能在本机定位）、
 事件归组（没有回合号的 hook 记录按用户指令划分回合、调用归到所在回合）、
 规则（表驱动，含"必须不报"；含脚本里读环境变量的三档划分）、
@@ -508,7 +575,9 @@ WorkBuddy / 千问办公本地记录导入（含千问真实消息格式的回�
 `review_prompt` 进会话详情和 JSON 导出；`argus summary` 的打印与复制）、
 提醒的消除与恢复（`tests/test_alerts.py`：提醒带 id、旧提醒用时间戳顶替；处理状态记在 `alerts-state.jsonl`，只追加、最后一条说了算；
 写接口的各类拒绝；`argus alerts` 的列出与标处理；演示数据自带提醒）、
-打包流程（许可文本收集、Release 说明取对应版本的那一段、README 与版本号对得上）。
+打包流程（许可文本收集、Release 说明取对应版本的那一段、README 与版本号对得上）、
+本地自定义策略与离线 `check`（内置 / 自定义命中、guard 决策、不执行不落盘、异常不写 argv）、
+增量 `digest`（事件窗口、同毫秒游标、pre/post 跨界、失败不推进、显式原子检查点、marks 与匿名分享）。
 ## 目录
 
 ```
@@ -530,6 +599,8 @@ argus/
   goals.py           目标对照：你的要求 ↔ 日志 ↔ AI 的总结     artifacts.py   产物核验（日志 + 磁盘）
   changes.py         改动清单与撤回线索（只读 git 索引）
   claims.py          声明-事实核对          guard.py    可选的执行前守卫
+  policy.py          本地自定义策略与离线检查
+  digest.py          增量简报、事件游标与匿名摘要
   plain.py           给不熟悉开发的人看的文案：三句白话、结论、一句话总结、总结词、术语表
   marks.py           误报标记：签名、落盘、应用到结论上
   clipboard.py       剪贴板：把总结词放进系统剪贴板（argus summary --copy）

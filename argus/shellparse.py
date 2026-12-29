@@ -227,9 +227,10 @@ def _var_value(m: re.Match, env: dict[str, str], quoted: bool) -> str:
         return "$ARGUS_UNKNOWN"                 # $1 $@ $? 这类特殊参数，或 ${数组} 等写法：取值未知
     value = env.get(name)
     op = m.group("op") or ""
-    if op in ("+", ":+"):                       # ${VAR:+另行取值}：有值用 word，没值为空
-        return _emit((m.group("word") or "") if value is not None else "", quoted)
-    if value is None and op in ("-", ":-"):     # ${VAR:-默认值}
+    if op in ("+", ":+"):                       # 冒号把空字符串也视为未设置；不带冒号只检查是否设置
+        use_word = value is not None and (op == "+" or value != "")
+        return _emit((m.group("word") or "") if use_word else "", quoted)
+    if op in ("-", ":-") and (value is None or (op == ":-" and value == "")):
         value = m.group("word") or ""
     return "$" + name if value is None else _emit(value, quoted)     # 未知：留着，由 paths.normalize_path 识别
 
@@ -260,6 +261,10 @@ def _resolve(cmd: str, inherited: dict[str, str] | None = None, in_dquote: bool 
     i, n = 0, len(cmd)
     start = True          # 现在在命令的开头：这里出现的 NAME=value 是赋值
     quoted = in_dquote    # 在双引号里
+    missing = object()
+    previous: dict[str, object] = {}       # 本条命令开头赋值前的值；临时赋值在命令结束后恢复
+    temporary = False                      # 赋值后面还有命令名：NAME=value command
+    permanent = False                      # export/declare 等赋值本来就对后续命令生效
     while i < n:
         if start and not quoted:
             while i < n and cmd[i].isspace():      # 命令开头的空白：跳过去再看下一个词是不是赋值
@@ -269,9 +274,15 @@ def _resolve(cmd: str, inherited: dict[str, str] | None = None, in_dquote: bool 
                 break
             m = _ASSIGN_HEAD.match(cmd, i)
             if m:
+                name = m.group("name")
+                prefix = cmd[i:m.start("name")]
+                if prefix.strip():
+                    permanent = True
+                if not permanent and name not in previous:
+                    previous[name] = env.get(name, missing)
                 value = _literal(m.group("value"), env)
-                env[m.group("name")] = value
-                out.append(cmd[i:m.start("name")] + m.group("name") + "=" + _emit(value, False))
+                env[name] = value
+                out.append(prefix + name + "=" + _emit(value, False))
                 i = m.end()
                 continue
         m = (_SCAN_IN if quoted else _SCAN_OUT).match(cmd, i)
@@ -280,17 +291,27 @@ def _resolve(cmd: str, inherited: dict[str, str] | None = None, in_dquote: bool 
             i += 1
             continue
         groups = m.groupdict()
-        if groups.get("var") is not None:
-            out.append(_var_value(m, env, quoted))
-        elif groups.get("dq") is not None:
-            quoted = not quoted
-            out.append('"')
-        elif groups.get("end") is not None:
+        if groups.get("end") is not None:
+            if temporary:
+                for name, old in previous.items():
+                    if old is missing:
+                        env.pop(name, None)
+                    else:
+                        env[name] = old
+            previous, temporary, permanent = {}, False, False
             start = True
             out.append(m.group(0))
-        else:              # 一段普通文本、单引号串或转义：照抄。命令的第一个词从这里开始
+        else:
+            if start and previous and not permanent:
+                temporary = True             # 赋值后出现命令名；这些赋值不能泄漏到下一个命令
             start = False
-            out.append(m.group(0))
+            if groups.get("var") is not None:
+                out.append(_var_value(m, env, quoted))
+            elif groups.get("dq") is not None:
+                quoted = not quoted
+                out.append('"')
+            else:                            # 一段普通文本、单引号串或转义：照抄
+                out.append(m.group(0))
         i = m.end()
     return "".join(out)
 
@@ -363,7 +384,7 @@ def _parse(cmd: str, level: int, parent: SimpleCommand | None, env: dict[str, st
         elif t in _SEPARATORS:
             idx = flush()
             current, redirects = [], []
-            pending_link = idx if t == "|" else None
+            pending_link = idx if t in ("|", "|&") else None
             if t == "(":
                 depth += 1
             elif t == ")":

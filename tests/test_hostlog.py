@@ -388,6 +388,23 @@ class QwenWorkImportTests(TempHome):
         self.assertEqual(s.calls[3].reason, "boom")
         self.assertTrue(sessions["qw:subagent:ses_sub"].is_subagent)
 
+    def test_only_completed_tools_get_a_success_post(self):
+        messages = [("m_status", T0, json.dumps({"role": "assistant"}))]
+        parts = {"m_status": []}
+        statuses = ("running", "pending", "unknown", "completed", "error", "cancelled", "failed")
+        for i, status in enumerate(statuses):
+            parts["m_status"].append((T0 + i, json.dumps(
+                {"type": "tool", "tool": "read", "callID": "call_" + status,
+                 "state": {"status": status, "input": {}, "output": status,
+                           "time": {"start": T0 + i, "end": T0 + i + 1}}})))
+        records = hostlog._QwenWork()._session("ses_status", False, None, T0, messages, parts, self.db)
+        events = {status: [r["event"] for r in records if r["tool_call"] == "call_" + status] for status in statuses}
+        for status in ("running", "pending", "unknown"):
+            self.assertEqual(events[status], ["PreToolUse"])                       # 没有明确结果：不能伪造 Post
+        self.assertEqual(events["completed"], ["PreToolUse", "PostToolUse"])
+        for status in ("error", "cancelled", "failed"):
+            self.assertEqual(events[status], ["PreToolUse", "PostToolUseFailure"])
+
     def test_recycle_bin_delete_is_not_reported_as_a_permanent_delete(self):
         s = hostlog.load_sessions(self.home)["qw:ses_abc"]
         a = analyze.analyze_all({"qw:ses_abc": s})["qw:ses_abc"]
@@ -769,6 +786,28 @@ class HostRecordDiskCacheTests(TempHome):
         self.assertEqual(second["qw:ses_abc"].turn_count, first["qw:ses_abc"].turn_count + 1)
         sub = "qw:subagent:ses_sub"                                               # 没变的子代理会话：用的还是缓存里的记录
         self.assertEqual([e.record for e in second[sub].events], [e.record for e in first[sub].events])
+
+    def test_same_size_in_place_qwen_update_invalidates_only_that_session(self):
+        """行数、最后 rowid、总长度都没变时，也要靠按 rowid 排序的数据 SHA-256 发现内容更新。"""
+        db = write_qwen(self.home)
+        hostlog.load_sessions(self.home)
+        st = db.stat()
+        con = sqlite3.connect(db)
+        changed = con.execute("update part set data = replace(data, '\"output\": \"done\"', '\"output\": \"DONE\"') "
+                              "where id = 'p1'").rowcount
+        con.commit()
+        con.close()
+        self.assertEqual(changed, 1)
+        self.assertEqual(db.stat().st_size, st.st_size)
+        os.utime(db, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))
+        forget_in_process_cache()
+        wb, qw = self._parse_counts()
+        with qw as convert:
+            second = hostlog.load_sessions(self.home)
+        self.assertEqual(convert.call_count, 1)                                   # ses_abc 必须重转，未变的子会话不用
+        post = next(e for e in second["qw:ses_abc"].events
+                    if e.record["event"] == "PostToolUse" and e.record["tool_call"] == "call_p1")
+        self.assertEqual(post.record["data"]["tool_response"], "DONE")
 
     def test_a_new_audit_log_entry_updates_a_transcript_that_did_not_change(self):
         """权限确认的过程来自 WorkBuddy 自己的审计日志：它多了一条记录，转写文件没变也要重新解析。"""

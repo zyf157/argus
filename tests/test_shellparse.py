@@ -20,6 +20,12 @@ class ShellParseTests(unittest.TestCase):
         self.assertEqual(progs("git commit -m 'fix (auth) & cleanup' 2>&1 | tee out.log"), ["git", "tee"])
         self.assertEqual([" → ".join(c.prog for c in ch) for ch in sp.parse("echo hi | grep x | wc -l").pipelines()],
                          ["echo → grep → wc"])
+        p = sp.parse("echo hi |& tee combined.log")
+        self.assertEqual(p.feeds, {0: [1]})                              # |& 同样传递输出（包括 stderr）
+        self.assertEqual([" → ".join(c.prog for c in ch) for ch in p.pipelines()], ["echo → tee"])
+        p = sp.parse("echo hi || echo fallback")
+        self.assertEqual(p.feeds, {})                                   # || 是失败后的分支，不是管道
+        self.assertFalse([ch for ch in p.pipelines() if len(ch) > 1])
 
     def test_quotes_do_not_hide_commands_but_do_not_create_them_either(self):
         self.assertEqual(progs("echo 'rm -rf / is dangerous' > notes.md"), ["echo"])
@@ -96,6 +102,24 @@ class ShellVariableTests(unittest.TestCase):
         self.assertEqual(self.commands('for f in *.txt; do rm "$f"; done')[1], ("do", ["rm", "$f"]))     # 循环变量的值不知道
         self.assertEqual(self.commands("awk '{print $1}' f")[0], ("awk", ["{print $1}", "f"]))       # 单引号里的不是变量
         self.assertEqual(self.commands("echo ${UNSET:-/tmp/def}")[0], ("echo", ["/tmp/def"]))
+
+    def test_parameter_operators_distinguish_unset_empty_and_nonempty(self):
+        """:-: 把空值视为未设置；不带冒号的 - 只处理 unset，:+ / + 同理。"""
+        commands = self.commands(
+            'E=; echo "${E:-default}" "${E-default}" "${E:+alt}" "${E+alt}"; '
+            'echo "${U:-default}" "${U-default}" "${U:+alt}" "${U+alt}"; '
+            'V=value; echo "${V:-default}" "${V-default}" "${V:+alt}" "${V+alt}"'
+        )
+        self.assertEqual(commands[1], ("echo", ["default", "", "", "alt"]))
+        self.assertEqual(commands[2], ("echo", ["default", "default", "", ""]))
+        self.assertEqual(commands[4], ("echo", ["value", "value", "alt", "alt"]))
+
+    def test_command_assignments_do_not_leak_but_standalone_assignments_do(self):
+        """NAME=value command 只给该命令提供临时环境；独立赋值仍更新后续 scope。"""
+        self.assertEqual(self.commands('A=outer; A=inner printenv A; echo "$A"; B=standalone; echo "$B"'),
+                         [("", []), ("printenv", ["A"]), ("echo", ["outer"]), ("", []), ("echo", ["standalone"])])
+        self.assertEqual(self.commands('A=inner printenv A; echo "${A:-missing}"')[1],
+                         ("echo", ["missing"]))
 
     def test_an_assignment_on_its_own_is_not_a_command(self):
         self.assertEqual(self.commands('T="C:/x/tmp/git"'), [("", [])])        # 以前会把最后一段 git 当成要运行的程序

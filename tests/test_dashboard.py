@@ -20,6 +20,7 @@ from support import TempHome, rec  # noqa: E402
 from argus import analyze, dashboard, demo, plain  # noqa: E402
 from argus import report as rpt  # noqa: E402
 from argus.dashboard import CSP, State, make_handler  # noqa: E402
+from argus.events import Event  # noqa: E402
 from argus.store import AuditLog, integrity_text  # noqa: E402
 
 
@@ -153,6 +154,13 @@ class DashboardApiTests(TempHome):
         self.assertTrue(all("time" in e and "kind" in e for e in data["events"]))
         risky = [e for e in json.loads(self.get("/api/events?after=0&limit=1000")[1])["events"] if e["severity"] == "critical"]
         self.assertTrue(risky and risky[0]["titles"])                   # 实时流里逐条带即时判定
+
+    def test_fallback_quick_findings_uses_the_current_data_dir(self):
+        event = Event.from_record(rec(900, "PreToolUse", "Bash", {"command": "printf hello"}, session="sess_quick"))
+        with mock.patch("argus.guard.quick_findings", return_value=[]) as quick:
+            row = dashboard._event_row(event, {}, True, self.home)
+        quick.assert_called_once_with(event.record, self.home)
+        self.assertEqual(row["session"], "sess_quick")
 
     def test_live_pickup_of_new_events(self):
         before = json.loads(self.get("/api/overview")[1])["head_seq"]
@@ -541,6 +549,10 @@ class DashboardConfigTests(TempHome):
                 status, data, _ = self.post(body, headers)
                 self.assertEqual(status, expected)
                 self.assertTrue(data["error"])
+        for _ in range(12):  # Windows 回归：提前拒绝的小 body 也必须先读完，不能因 TCP RST 丢掉 403 响应
+            status, data, _ = self.post(self.good(notify="none"), {"Host": "evil.example"})
+            self.assertEqual(status, 403)
+            self.assertTrue(data["error"])
         self.assertEqual(json.loads(self.get("/api/overview")[1])["config"]["notify"], "auto")
 
     def test_settings_follow_the_data_the_dashboard_is_looking_at(self):

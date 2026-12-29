@@ -10,7 +10,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
-from support import ROOT, TempHome, run, sh  # noqa: E402
+from support import ROOT, TempHome, edit, run, sh  # noqa: E402
 
 from argus import analyze, classify as C, cli, marks, plain, report as rpt  # noqa: E402
 from argus.rules import runtime  # noqa: E402
@@ -114,6 +114,14 @@ class ExplainTests(unittest.TestCase):
         """新加了规则还没写白话：先用规则自己的标题、后果、建议，不会报错。"""
         out = plain.explain(finding("future.brand_new", target="x", title="标题 {带花括号}", why="后果", advice="建议"))
         self.assertEqual(out, {"what": "标题 {带花括号}", "impact": "后果", "do": "建议"})
+
+    def test_test_edit_without_a_rerun_does_not_claim_tests_passed(self):
+        a = run([sh("python -m pytest", 1), edit("tests/test_auth.py", "def test_a(): pass")])
+        hit = next(f for f in a.findings if f.rule == "tests.modified_after_failure")
+        out = plain.explain(hit)
+        self.assertIn("之后没有重新运行", out["what"])
+        self.assertNotIn("然后测试就通过", out["what"])
+        self.assertIn("重新运行测试", out["do"])
 
 
 class SummarizeTests(unittest.TestCase):

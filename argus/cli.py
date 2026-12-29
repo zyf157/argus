@@ -17,7 +17,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from argus import __version__, analyze, clipboard, config, coverage, demo, doctor, hookrunner, install, marks, paths, plain, titles
+from argus import __version__, analyze, clipboard, config, coverage, demo, digest as digest_mod, doctor, hookrunner, install, marks, paths, plain, titles
 from argus import alerts as alert_mod
 from argus import report as rpt
 from argus.claims import VERDICT_LABEL
@@ -57,7 +57,10 @@ def _pick_session(sessions, key: str | None) -> str | None:
 def _when(text: str) -> datetime:
     """--since / --until 的时间：2026-01-02、2026-01-02 15:30 或 2026-01-02T15:30:00，按本机时区算。看不懂就抛 ValueError。"""
     try:
-        return datetime.fromisoformat(text.strip().replace("T", " ")).astimezone()
+        raw = text.strip()
+        if raw.endswith(("Z", "z")):                    # Python 3.10 的 fromisoformat 还不认识 Z
+            raw = raw[:-1] + "+00:00"
+        return datetime.fromisoformat(raw.replace("T", " ")).astimezone()
     except ValueError:
         raise ValueError(f"看不懂时间“{text}”：请写成 2026-01-02 或 2026-01-02 15:30") from None
 
@@ -262,7 +265,7 @@ def cmd_watch(args) -> int:
                 if e.kind == "prompt":
                     print(f"\n{stamp} ▶ 用户指令  {esc(e.data.get('prompt'), 88)}   [会话 {analyze.short_id(e.session)} · 模式 {e.mode}]")
                 elif e.kind == "tool.pre":
-                    hits = [f for f in guard.quick_findings(e.record) if f.weight >= 1]
+                    hits = [f for f in guard.quick_findings(e.record, args.data_dir) if f.weight >= 1]
                     top = hits[0] if hits else None
                     _, target = tool_action(e.tool, e.tool_input)
                     badge = rpt.SEV_LABEL[top.severity] if top else "－"
@@ -304,6 +307,101 @@ def cmd_verify(args) -> int:
 
 def cmd_coverage(args) -> int:
     print(coverage.render(coverage.coverage(args.data_dir, args.zcode_log)))
+    return 0
+
+
+def cmd_check(args) -> int:
+    """非 debug 的 check 异常绝不进通用 crash_log：argv 里有完整的待检查命令。"""
+    try:
+        return _cmd_check(args)
+    except ValueError as exc:
+        print(exc)
+        return 2
+    except Exception as exc:
+        if getattr(args, "debug", False):
+            raise
+        print(f"离线检查失败：{type(exc).__name__}。未写错误日志；加 --debug 可查看调用过程。", file=sys.stderr)
+        return 1
+
+
+def _cmd_check(args) -> int:
+    """离线检查一条 shell 命令：只构造内存事件，不执行，也不写审计日志。"""
+    from argus import guard
+
+    record = {
+        "seq": 1, "ts": now_iso(), "event": "PreToolUse", "session": "sess_check", "turn": "check",
+        "tool_call": "check", "cwd": os.getcwd(), "mode": "offline", "harness": "argus",
+        "data": {"tool_name": "Bash", "tool_input": {"command": args.shell}},
+    }
+    try:
+        findings = guard.quick_findings(record, args.data_dir)
+    except ValueError as exc:
+        print(exc)
+        return 2
+    mode = config.load(args.data_dir, strict=True).get("guard", "off")
+    blocking = any(f.weight >= 10 and not f.rule.startswith(guard.SKIP) for f in findings)
+    decision = mode if mode in ("ask", "deny") and blocking else "allow"
+    if args.json:
+        print(json.dumps({
+            "guard": {"mode": mode, "would_be": decision},
+            "findings": [finding.as_dict() for finding in findings],
+        }, ensure_ascii=False, indent=2))
+        return 0
+    print(f"离线检查（只静态分析，未执行命令，未写审计日志）· 自定义规则来自 {config.config_path(args.data_dir)}")
+    print(f"Guard 模式  {mode} · would-be 决策  {decision}")
+    if not findings:
+        print("未发现风险：内置与自定义规则均无命中。")
+        return 0
+    print(f"发现 {len(findings)} 项（内置与自定义）：")
+    for finding in findings:
+        print(f"  [{rpt.SEV_LABEL.get(finding.severity, finding.severity)}] {finding.rule}  {finding.title}")
+        print(f"      后果  {finding.why}")
+        print(f"      建议  {finding.advice}")
+    return 0
+
+
+def cmd_digest(args) -> int:
+    try:
+        cursors = None
+        if args.since_last:
+            checkpoint = digest_mod.load_checkpoint(args.data_dir)
+            if checkpoint is None:
+                print("还没有检查点，不能使用 --since-last。首次请先运行 argus digest --mark-seen；"
+                      "也可以用 --since 明确指定起点。")
+                return 2
+            since, cursors = checkpoint.display_time, checkpoint.cursors
+        else:
+            since = _when(args.since) if args.since else None
+        result, latest, next_cursors = digest_mod.collect(args.data_dir, since=since, cursors=cursors, hook_only=args.hook_only)
+    except ValueError as exc:
+        print(exc)
+        return 2
+    except RuntimeError as exc:
+        print(exc)
+        return 1
+
+    checkpoint_updated = False
+    if args.mark_seen and latest is not None:
+        # collect 已经全部成功才走到这里；原子替换失败会保留旧检查点。
+        digest_mod.write_checkpoint(latest, args.data_dir, cursors=next_cursors)
+        checkpoint_updated = True
+    if args.share:
+        output = digest_mod.shared(result)
+    else:
+        output = {"share": False, **result}
+    output["checkpoint_updated"] = checkpoint_updated
+    if checkpoint_updated:
+        output["checkpoint"] = latest.astimezone().isoformat(timespec="milliseconds")
+    if args.json:
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+    else:
+        print(digest_mod.render_text(result, share=args.share))
+        if checkpoint_updated:
+            print(f"检查点已更新到 {output['checkpoint']}。下次可用 --since-last。")
+        elif args.mark_seen:
+            print("没有可标记的事件，检查点未更新。")
+        else:
+            print("检查点未更新；确认这份简报后加 --mark-seen，下次可用 --since-last。")
     return 0
 
 
@@ -511,14 +609,24 @@ def cmd_config(args) -> int:
         for k, v in config.load().items():
             print(f"  {k:<16} {v}")
         print("\n可设置项：guard (off|ask|deny) · alerts (true|false) · alert_severity (low|medium|high|critical) · notify (auto|toast|beep|none)\n"
-              "          skip_hosts (一键开始时不自动接入的宿主，逗号分隔，如 copilot,codex；留空表示都不跳过)")
+              "          skip_hosts (一键开始时不自动接入的宿主，逗号分隔，如 copilot,codex；留空表示都不跳过)\n"
+              "          custom_rules (自定义规则 JSON 列表；通常直接编辑 config.json 更易读)")
         return 0
     if len(args.set) != 2 or args.set[0] not in config.DEFAULTS:
         print("用法：python -m argus config <键> <值>   （键见 python -m argus config）")
         return 2
     key, raw = args.set
     value: object = raw
-    if key == "skip_hosts":
+    if key == "custom_rules":
+        from argus import policy
+
+        try:
+            value = json.loads(raw)
+            policy.validate(value)
+        except ValueError as exc:
+            print(f"custom_rules 不是合法的规则 JSON：{exc}")
+            return 2
+    elif key == "skip_hosts":
         value = [x for x in re.split(r"[,\s，、]+", raw) if x]
         unknown = [x for x in value if x not in install.HARNESSES]   # type: ignore[union-attr]
         if unknown:
@@ -566,6 +674,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--min-severity", choices=tuple(_SEV_MIN), help="只看最严重的问题达到这个等级的会话")
     sp.add_argument("--limit", type=int, help="只列最近有活动的前 N 个")
     sp.add_argument("--json", action="store_true", help="输出 JSON（给脚本读），不输出表格")
+    sp = add("check", cmd_check, "离线静态检查一条 shell 命令（不执行、不写审计日志）")
+    sp.add_argument("--shell", required=True, help="要检查的完整命令；只分析，不执行")
+    sp.add_argument("--json", action="store_true", help="输出 JSON，含内置与自定义发现及 would-be 决策")
+    sp = add("digest", cmd_digest, "增量简报与匿名聚合摘要")
+    window = sp.add_mutually_exclusive_group()
+    window.add_argument("--since", help="只分析这个时间之后的事件：2026-01-02 或 2026-01-02 15:30")
+    window.add_argument("--since-last", action="store_true", help="从 last-audit.json 检查点之后开始；没有检查点会报错")
+    sp.add_argument("--mark-seen", action="store_true", help="分析成功后，把当前最新事件时间原子写入检查点（默认绝不更新）")
+    sp.add_argument("--share", action="store_true", help="匿名摘要：只输出聚合数量和时间范围，不含会话明细")
+    sp.add_argument("--json", action="store_true", help="输出结构化 totals/sessions；--share 时省略 sessions")
+    sp.add_argument("--hook-only", action="store_true", help="只看 hook 独立采集的会话，不并入宿主本地记录")
     sp = add("alerts", cmd_alerts, "回合结束的提醒：列出来，标已处理（消除）或恢复")
     sp.add_argument("session", nargs="?", help="只看这个会话（名称或 ID）；默认全部")
     group = sp.add_mutually_exclusive_group()

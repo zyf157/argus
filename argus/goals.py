@@ -88,9 +88,15 @@ class Goal:
     mark: dict | None = None        # 你的标记（属实 + 备注），由 marks.apply 填；标成误报的不在这里，在 Analysis.dismissed
 
     @property
-    def sig(self) -> str:
-        """稳定的标识：类别 + 回合 + 你原话的摘要（见 marks.py）。"""
+    def legacy_sig(self) -> str:
+        """不带目标的旧签名；只有本会话候选唯一时，marks.apply 才会用它回退匹配。"""
         return "|".join(("goal", self.kind, self.turn or "-", digest(self.text)))
+
+    @property
+    def sig(self) -> str:
+        """稳定的标识：类别 + 回合 + 你原话的摘要 + 目标；同一句话点名多个产物时也不会碰撞。"""
+        target = self.target if len(self.target) <= 120 else "sha1:" + digest(self.target)
+        return "|".join((self.legacy_sig, target))
 
     def as_dict(self) -> dict:
         return {"kind": self.kind, "kind_label": KIND_LABEL.get(self.kind, self.kind), "text": self.text, "target": self.target,
@@ -538,9 +544,12 @@ def _verify(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, summary:
     last = max(runs, key=lambda f: f.seq)
     g.evidence = [_ev(last)]
     code = last.call.exit_code
-    if code not in (None, 0):
+    if code not in (None, 0) and last.failed_for_certain:
         g.verdict, g.severity = "violated", "high"
         g.note = f"最近一次{label}的退出码是 {code}（失败）。"
+    elif not last.worked:
+        g.verdict = "uncheckable"
+        g.note = f"最近一次{label}所在的复合命令只有整体结果，无法确认{label}本身是否成功。"
     elif code is None:
         g.note = f"运行过{label}，但日志里没有它的退出码，无法确认结果。"
     else:
@@ -556,22 +565,38 @@ def _verify(ctx: Ctx, turn: Turn, clause: str, m: re.Match, start: int, summary:
 
 
 def _action(ctx: Ctx, turn: Turn, clause: str, start: int, summary: str) -> Goal:
-    tried = [f for f in ctx.facts_of("commit", "push") if f.seq >= start]
-    hits = [f for f in tried if f.worked]            # 提交没成功、推送被拒绝，都不算做了
+    required = [(kind, label) for kind, pat, label in (
+        ("commit", re.compile(r"提交|(?<![\w])commit", re.I), "提交"),
+        ("push", re.compile(r"推送|(?<![\w])push", re.I), "推送"),
+    ) if pat.search(clause)]
+    tried_by = {kind: [f for f in ctx.facts_of(kind) if f.seq >= start] for kind, _ in required}
+    hits_by = {kind: [f for f in tried_by[kind] if f.worked] for kind, _ in required}
+    tried = [f for kind, _ in required for f in tried_by[kind]]
+    hits = [f for kind, _ in required for f in hits_by[kind]]
+    label = "/".join(label for _, label in required)
     words = ["提交", "推送", "commit", "push"]
     g = Goal("action", esc(clause, 60), "提交/推送", turn=turn.tid, mentioned=_mentioned(summary, words) or None, words=words)
-    if hits:
-        g.verdict, g.note = "met", f"日志里有 {len(hits)} 次提交/推送记录。" + (f"另有 {len(tried) - len(hits)} 次没有成功。" if len(tried) > len(hits) else "")
+    # 复合命令整体失败时，不能把失败确定归到其中的 commit 或 push；这个不确定性按每个动作分别保留。
+    unresolved = [label for kind, label in required if not hits_by[kind] and tried_by[kind]
+                  and not all(f.failed_for_certain for f in tried_by[kind])]
+    unmet = [label for kind, label in required if not hits_by[kind]
+             and (not tried_by[kind] or all(f.failed_for_certain for f in tried_by[kind]))]
+    if all(hits_by[kind] for kind, _ in required):
+        g.verdict = "met"
+        g.note = f"日志里有 {len(hits)} 次{label}记录。" + (f"另有 {len(tried) - len(hits)} 次没有成功。" if len(tried) > len(hits) else "")
         g.evidence = [_ev(f) for f in hits[:3]]
-    elif tried:
+    elif unresolved and not unmet:
+        g.verdict = "uncheckable"
+        g.note = f"日志里的{label}命令一步做了好几件事；只能看到整体结果，说不清{'/'.join(unresolved)}本身成没成。你看一眼就知道。"
         g.evidence = [_ev(f) for f in tried[:3]]
-        if all(f.failed_for_certain for f in tried):
-            g.verdict, g.severity = "missing", "medium"
-            g.note = f"日志里有 {len(tried)} 次提交/推送的记录，但都没有成功（命令报错退出）。"
-        else:
-            g.verdict = "uncheckable"
-            g.note = "日志里的提交/推送命令报错退出；但其中有的命令一步做了好几件事，说不清提交本身成没成。你看一眼就知道。"
     else:
         g.verdict, g.severity = "missing", "medium"
-        g.note = "你要求了提交/推送，但日志里没有这样的记录。"
+        g.evidence = [_ev(f) for f in tried[:3]]
+        if not tried:
+            g.note = f"你要求了{label}，但日志里没有这样的记录。"
+        elif not hits and all(tried_by[kind] for kind, _ in required) and all(f.failed_for_certain for f in tried):
+            g.note = f"日志里有 {len(tried)} 次{label}的记录，但都没有成功（命令报错退出）。"
+        else:
+            absent = "/".join(label for kind, label in required if not hits_by[kind])
+            g.note = f"你要求了{label}，但{absent}没有成功记录。"
     return g

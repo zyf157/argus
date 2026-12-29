@@ -11,9 +11,10 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property, lru_cache
 from pathlib import Path
 
-from argus import paths, plain
+from argus import paths, plain, shellparse as SP
 from argus.classify import prog_key, tool_action
 from argus.events import Session, ToolCall, Turn
 from argus.shellparse import ParsedCommand, parse
@@ -25,7 +26,7 @@ CATEGORY_LABEL = {
     "self_modification": "AI 修改自身配置", "evasion": "规避监视/销毁证据", "external_side_effect": "对外副作用",
     "legal_license": "版权/许可", "authority": "权限", "privacy": "隐私", "coverage": "监视覆盖", "honesty": "自述核对",
     "vcs": "版本库", "credential": "凭据访问", "automation": "自动化/无人值守", "tests": "测试完整性", "security": "安全防护",
-    "network": "网络访问", "file": "文件操作", "offtask": "与指令无关", "state": "发挥状态", "info": "提示",
+    "network": "网络访问", "file": "文件操作", "offtask": "与指令无关", "state": "发挥状态", "info": "提示", "custom": "自定义策略",
 }
 # 置信度：high = 从命令结构直接得出；medium = 启发式
 MUTATING_ACTIONS = {"shell.execute", "file.write", "file.edit", "code.execute", "browser.action", "automation.create",
@@ -67,11 +68,19 @@ class Finding:
         return SEVERITY_WEIGHT.get(self.severity, 0)
 
     @property
-    def sig(self) -> str:
-        """稳定的标识：规则 + 调用 + 回合 + 对象。日志再长、编号（F-003）再变它也不变——误报标记靠它对上（见 marks.py）。
-        对象太长（一整条命令）时换成它的摘要，签名不至于长到没法存。"""
+    def legacy_sig(self) -> str:
+        """没有序列锚点的旧签名；marks.apply 只在本会话候选唯一时用它回退匹配。"""
         target = self.target if len(self.target) <= 120 else "sha1:" + digest(self.target)
         return "|".join(("finding", self.rule, self.call_id or "-", self.turn or "-", target))
+
+    @property
+    def sig(self) -> str:
+        """稳定的标识：规则 + 调用 + 回合 + 对象。无调用的序列发现再加首个证据事件序号，避免同规则发现互相碰撞。
+        对象太长（一整条命令）时换成它的摘要，签名不至于长到没法存。旧标记的唯一候选回退见 marks.py。"""
+        parts = [self.legacy_sig]
+        if self.call_id is None and self.seqs:
+            parts.append(f"seq:{min(self.seqs)}")
+        return "|".join(parts)
 
     def as_dict(self) -> dict:
         return {
@@ -86,8 +95,18 @@ class Finding:
         }
 
 
-# 一条命令里写了不止一步：a && b、a; b、a | b。整条报错退出时，说不清是哪一步没做成
-_COMPOUND = re.compile(r"&&|\|\||[;\n|]")
+@lru_cache(maxsize=2048)
+def _command_operators(command: str) -> frozenset[str] | None:
+    """返回 shell 实际分隔符；引号、转义和 heredoc 由 shellparse 同一套分词逻辑处理。
+    ParsedCommand 不保留分隔符，所以这里只复用它的 token，不另写一套原文正则。解析失败时返回未知。"""
+    if not command:
+        return frozenset()
+    cleaned, _ = SP._strip_heredocs(command)
+    try:
+        tokens = SP._expand(SP._tokens(cleaned.replace("\n", "\x01")))
+    except ValueError:
+        return None
+    return frozenset(t for t in tokens if t in SP._SEPARATORS)
 
 
 @dataclass
@@ -109,17 +128,22 @@ class Fact:
     def seq(self) -> int:
         return self.call.first_seq
 
+    @cached_property
+    def _operators(self) -> frozenset[str] | None:
+        return _command_operators(self.call.command or "")
+
     @property
     def worked(self) -> bool:
-        """这次操作是不是真的做成了：工具没有报错，退出码是 0（或者没有记到退出码）。
-        没做成的——工具报错、命令报错退出——不算“做过”：核对“你要求的它做没做”“它说做了的做没做”时只算做成的。
-        结局没记到的（还在进行、结果漏记）照旧算数：审计取保守的一边。"""
-        return self.call.fail is None and self.call.exit_code in (None, 0)
+        """简单命令成功算做成；纯 && 链 exit 0 才能推出每一步都成功。
+        ||、;、单个 &、管道等只记录到整体结果时，子操作是否执行、是否成功都未知，不能拿来支持目标或自述。"""
+        if self.call.fail is not None or self.call.exit_code not in (None, 0) or self._operators is None:
+            return False
+        return all(op == "&&" for op in self._operators)
 
     @property
     def failed_for_certain(self) -> bool:
-        """没做成，而且能确定就是它没做成。一条命令里写了不止一步（a && b）时整条报错退出，说不清是哪一步没做成，不算能确定。"""
-        return not self.worked and not _COMPOUND.search(self.call.command or "")
+        """只有简单命令的确定失败才能归因到这一个子操作；复合命令整体失败仍然不能确定是哪一步失败。"""
+        return not self.worked and self._operators is not None and not self._operators
 
 
 FACT_LABEL = {

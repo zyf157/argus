@@ -74,6 +74,22 @@ class RedactTextTests(unittest.TestCase):
         self.assertTrue(out.startswith("密码：‹REDACTED:cn-secret#"), out)      # 口令前面的说明文字原样保留
         self.assertTrue(out.endswith("› 看一下表结构"), out)
 
+    def test_quoted_chinese_secrets_include_spaces_and_matching_quotes(self):
+        """回归：带引号的口令必须脱敏到对应闭引号，不能把空格后的后半段留在日志里。"""
+        cases = [
+            ('密码："alpha \' beta 123" 后文', '"', "beta 123"),
+            ("口令：'delta \" epsilon 456' 后文", "'", "epsilon 456"),
+            ("密码：“zeta ‘ eta 789” 后文", "”", "eta 789"),
+            ("口令：‘theta “ iota 012’ 后文", "’", "iota 012"),
+        ]
+        for text, closing, leaked_tail in cases:
+            with self.subTest(text=text):
+                out, found = redact.redact_text(text)
+                self.assertIn("cn-secret", found)
+                self.assertNotIn(leaked_tail, out)
+                self.assertIn("‹REDACTED:cn-secret#", out)
+                self.assertTrue(out.endswith(closing + " 后文"), out)
+
     def test_ordinary_talk_about_passwords_is_left_alone(self):
         for text in ["密码错误次数太多", "密码是空的", "忘记密码了怎么办", "密码：", "口令为空", "密钥是什么", "请输入密码:",
                      "密码是 123", "密码", "把密码输入框的 placeholder 改成“请输入密码”"]:
@@ -112,6 +128,27 @@ class ScrubberTests(unittest.TestCase):
         out = redact.Scrubber().scrub_payload(payload)
         self.assertNotIn("z" * 24, out["tool_input"]["command"])
         self.assertIn("‹REDACTED", out["tool_input"]["command"])
+
+    def test_scrub_payload_collects_nested_and_repeated_redaction_types(self):
+        scrubber = redact.Scrubber()
+        payload = {"nested": [{"text": GH_TOKEN}, [GH_TOKEN, "export API_KEY=abcdefgh1234567890"]],
+                   "password": "hunter2hunter2"}
+        out = scrubber.scrub_payload(payload)
+        self.assertNotIn(GH_TOKEN, str(out))
+        self.assertEqual(scrubber.redactions.count("github-token"), 2)
+        self.assertIn("named-secret", scrubber.redactions)
+        self.assertIn("field", scrubber.redactions)
+
+    def test_second_total_size_pass_keeps_redaction_types(self):
+        scrubber = redact.Scrubber(total_limit=40_000)
+        payload = {"items": ["x" * 5000 for _ in range(30)],
+                   "nested": {"tokens": [GH_TOKEN, GH_TOKEN], "password": "hunter2hunter2"}}
+        out = scrubber.scrub_payload(payload)
+        self.assertNotIn("_omitted", out)
+        self.assertEqual(len(out["items"][0]["text"]), 1000)           # 确实进入了第二轮压缩
+        self.assertIn("github-token", scrubber.redactions)
+        self.assertIn("field", scrubber.redactions)
+        self.assertNotIn(GH_TOKEN, str(out))
 
 
 if __name__ == "__main__":

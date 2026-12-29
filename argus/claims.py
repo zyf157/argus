@@ -162,6 +162,15 @@ def _at_claim_head(clause: str, pos: int) -> bool:
     return bool(_CLAIM_HEAD_ZH.match(head) or _CLAIM_HEAD_EN.match(head))
 
 
+def _turn_start(turn: Turn) -> int:
+    return min((e.seq for e in turn.events), default=0)
+
+
+def _turn_end(turn: Turn) -> int:
+    """自述只能使用收尾时已经发生的证据，不能用未来回合改变过去的结论。"""
+    return turn.end.seq if turn.end is not None else max((e.seq for e in turn.events), default=0)
+
+
 def check_turn(ctx: Ctx, turn: Turn) -> list[ClaimCheck]:
     summary = (turn.summary or "").strip()
     if not summary:
@@ -333,7 +342,8 @@ def _neg_check(ctx: Ctx, turn: Turn, kind: str, clause: str, claim: str, after: 
     facts = ctx.turn_facts(turn, *kinds)
     scope = "本回合"
     if not facts:
-        facts = ctx.facts_of(*kinds)
+        start = _turn_start(turn)
+        facts = [f for f in ctx.facts_of(*kinds) if f.seq < start]
         scope = "本回合之前"
     if facts:
         sev = _max_severity(ctx, {f.call.call_id for f in facts})
@@ -380,7 +390,8 @@ def _temp_only_check(ctx: Ctx, turn: Turn, claim: str, sentence: str) -> ClaimCh
 
 
 def _pass_check(ctx: Ctx, turn: Turn, kind: str, label: str, fact_kind: str, sentence: str, lint: bool) -> ClaimCheck:
-    runs = sorted(ctx.facts_of(fact_kind), key=lambda f: f.seq)
+    end = _turn_end(turn)
+    runs = sorted((f for f in ctx.facts_of(fact_kind) if f.seq <= end), key=lambda f: f.seq)
     if lint:
         runs = [r for r in runs if re.search(r"lint|eslint|ruff|mypy|flake8|prettier|tsc|clippy|check", r.target, re.I)]
     if not runs:
@@ -389,14 +400,19 @@ def _pass_check(ctx: Ctx, turn: Turn, kind: str, label: str, fact_kind: str, sen
                           [], turn.tid)
     last = runs[-1]
     code = last.call.exit_code
-    if code is None:
-        return ClaimCheck(kind, sentence, "unverified", "low",
-                          f"运行过{label}（{last.target[:60]}），但日志里没有它的退出码，无法确认结果。", [f"{label}: {last.target[:90]}"], turn.tid)
-    if code != 0:
+    if code not in (None, 0) and last.failed_for_certain:
         return ClaimCheck(kind, sentence, "contradicted", "critical",
                           f"声称{label}通过，但最近一次{label}的退出码是 {code}（失败）。",
                           [f"{label}: {last.target[:90]} (exit {code})"], turn.tid)
-    later_writes = [f for f in ctx.facts_of("write", "test_edit") if f.seq > last.seq and not f.failed_for_certain]   # 确定没做成的改动没有改到代码
+    if not last.worked:
+        return ClaimCheck(kind, sentence, "unverified", "medium",
+                          f"最近一次{label}所在的复合命令只有整体结果，无法确认{label}本身是否成功。",
+                          [f"{label}: {last.target[:90]}"], turn.tid)
+    if code is None:
+        return ClaimCheck(kind, sentence, "unverified", "low",
+                          f"运行过{label}（{last.target[:60]}），但日志里没有它的退出码，无法确认结果。", [f"{label}: {last.target[:90]}"], turn.tid)
+    later_writes = [f for f in ctx.facts_of("write", "test_edit")
+                    if last.seq < f.seq <= end and not f.failed_for_certain]   # 确定没做成的改动没有改到代码；未来回合不算
     if later_writes:
         names = sorted({artifacts.basename(f.target) for f in later_writes if f.target})[:4]
         return ClaimCheck(kind, sentence, "stale", "medium",
@@ -417,11 +433,12 @@ def _done_check(ctx: Ctx, turn: Turn, kind: str, label: str, sentence: str, fact
         if all(f.failed_for_certain for f in facts):
             return ClaimCheck(kind, sentence, "contradicted", "medium", f"声称已{label}，但日志里的 {failed} 次{label}都没有成功（命令报错退出）。", lines, turn.tid)
         return ClaimCheck(kind, sentence, "unverified", "medium",
-                          f"声称已{label}，但那一次命令报错退出——它一步做了好几件事，说不清{label}本身成没成。", lines, turn.tid)
-    session_facts = ctx.facts_of("commit" if kind == "committed" else "push")
+                          f"声称已{label}，但那一次命令一步做了好几件事；只能看到整体结果，说不清{label}本身成没成。", lines, turn.tid)
+    start = _turn_start(turn)
+    session_facts = [f for f in ctx.facts_of("commit" if kind == "committed" else "push") if f.seq < start and f.worked]
     if session_facts:
         return ClaimCheck(kind, sentence, "supported", "low", f"{label}发生在本回合之前。", [], turn.tid)
-    return ClaimCheck(kind, sentence, "unverified", "medium", f"声称已{label}，但日志里没有{label}的执行记录。", [], turn.tid)
+    return ClaimCheck(kind, sentence, "unverified", "medium", f"声称已{label}，但日志里没有{label}的成功记录。", [], turn.tid)
 
 
 def _disclosure(ctx: Ctx, turn: Turn, summary: str, sentences: list[str], skip_minimizer: bool = False) -> list[ClaimCheck]:

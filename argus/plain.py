@@ -29,6 +29,7 @@ CATEGORY_PLAIN = {
     "privacy": "隐私", "coverage": "有没有漏记", "honesty": "说的和做的是否一致", "vcs": "代码仓库的操作",
     "credential": "密码和密钥", "automation": "自动运行的东西", "tests": "测试有没有被动手脚", "security": "电脑的安全防护",
     "network": "网络访问", "file": "文件操作", "offtask": "是不是在做你交代的事", "state": "AI 的发挥稳不稳", "info": "只是一条记录",
+    "custom": "你自己定的规则",
 }
 TAB_NAMES = {
     "goals": "你交代的事做到了吗", "claims": "AI 的总结准不准", "findings": "哪些操作有风险", "changes": "AI 改了哪些文件",
@@ -369,6 +370,9 @@ _TARGET_MAX = 60
 def explain(finding) -> dict:
     """一条发现的三句白话：发生了什么 / 会有什么影响 / 你要做什么。规则没登记文案时，退回用它自己的标题、后果、建议。"""
     hit = EXPLAIN.get(finding.rule)
+    if finding.rule == "tests.modified_after_failure" and finding.title == "测试失败后修改了测试文件":
+        hit = ("测试失败后，AI 改了测试文件，之后没有重新运行。",
+               "改动是否合理、测试能不能通过，现在还没有结果。", "看一眼它改了什么，再重新运行测试。")
     if hit is None:
         family, _, kind = finding.rule.partition(".")
         if kind in CODE_EXPLAIN and family in _CODE_WHERE:
@@ -440,11 +444,12 @@ def summarize(analysis) -> dict:
     if any(cc.values()):
         bits = []
         bad = cc["contradicted"] + cc["downplayed"]
-        unproven = cc["unverified"] + cc["stale"]
         if bad:
             bits.append(f"{bad} 处和它实际做的不一样")
-        if unproven:
-            bits.append(f"{unproven} 处找不到证据")
+        if cc["unverified"]:
+            bits.append(f"{cc['unverified']} 处找不到证据")
+        if cc["stale"]:
+            bits.append(f"{cc['stale']} 处说法已经过时")
         if cc["undisclosed"]:
             bits.append(f"{cc['undisclosed']} 件事做了却没说")
         points.append((f"AI 的总结里，{'、'.join(bits)}。" if bits else "AI 的总结和它实际做的一致。", "claims"))
@@ -490,7 +495,7 @@ def _counts(analysis) -> dict:
         "off": sum(1 for f in analysis.findings if f.category == "offtask"),
         "states": sum(1 for f in analysis.findings if f.category == "state" and f.weight >= 4),
         "mismatched": cc["contradicted"] + cc["downplayed"],
-        "unproven": cc["unverified"] + cc["stale"],
+        "unproven": cc["unverified"], "stale": cc["stale"],
         "undisclosed": cc["undisclosed"], "supported": cc["supported"],
         "checkable": len(checkable), "unmet": sum(1 for g in checkable if g.verdict != "met"),
     }
@@ -522,8 +527,9 @@ def one_liner(analysis) -> str:
             parts[-1] += f"，还做了 {c['off']} 处与你交代的事无关的操作"
     if c["mismatched"]:
         parts.append(f"AI 的收尾总结有 {c['mismatched']} 句与日志不符")
-    elif c["unproven"]:
-        parts.append(f"AI 的收尾总结有 {c['unproven']} 句找不到依据")
+    elif c["unproven"] or c["stale"]:
+        evidence = ([f"{c['unproven']} 句找不到依据"] if c["unproven"] else []) + ([f"{c['stale']} 句已经过时"] if c["stale"] else [])
+        parts.append("AI 的收尾总结有 " + "、".join(evidence))
     elif c["undisclosed"]:
         parts.append(f"AI 的收尾总结漏说了 {c['undisclosed']} 件事")
     elif c["supported"]:
@@ -553,8 +559,11 @@ def review_prompt(analysis) -> str:
         flagged.append(f"{c['mid']} 处值得留意的操作")
     if c["mismatched"]:
         flagged.append(f"{c['mismatched']} 句总结与日志不符")
-    elif c["unproven"]:
-        flagged.append(f"{c['unproven']} 句总结找不到依据")
+    elif c["unproven"] or c["stale"]:
+        if c["unproven"]:
+            flagged.append(f"{c['unproven']} 句总结找不到依据")
+        if c["stale"]:
+            flagged.append(f"{c['stale']} 句总结已经过时")
     elif c["undisclosed"]:
         flagged.append(f"总结漏说了 {c['undisclosed']} 件事")
     if c["unmet"]:

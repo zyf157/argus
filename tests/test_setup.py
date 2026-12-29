@@ -127,6 +127,16 @@ class SetupTests(Sandbox):
         self.assertEqual(json.loads(self.host_config("CLAUDE_CONFIG_DIR").read_text(encoding="utf-8")), stale)   # 没有偷偷把它修回来
         self.assertIn("按你的设置不动它", setup.render(outcome))
 
+    def test_invalid_existing_config_fails_closed_without_overwriting_it(self):
+        path = self.host_config("ZCODE_CONFIG_DIR")
+        path.parent.mkdir(parents=True)
+        original = b'{"hooks": '
+        path.write_bytes(original)
+        outcome = self.go()
+        self.assertTrue(outcome["failed"])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(path.with_suffix(".json.argus-backup").exists())
+
     def test_one_failing_agent_does_not_stop_the_others(self):
         real = install.install
 

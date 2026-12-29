@@ -369,7 +369,8 @@ class State:
         else:   # 分叉过的日志：游标那一条（或序号比它小的最后一条）之后的位置，才算这之后新到的
             start = 1 + max((i for i, s in enumerate(snap.seqs) if s <= after), default=-1)
         return {"head_seq": snap.seqs[-1] if snap.seqs else 0,
-                "events": [_event_row(e, snap.by_call, e.session in snap.broken) for e in snap.events[start:start + limit]]}
+                "events": [_event_row(e, snap.by_call, e.session in snap.broken, self.data_dir)
+                           for e in snap.events[start:start + limit]]}
 
     def coverage(self) -> dict:
         if time.time() - self._coverage[0] > COVERAGE_TTL:
@@ -387,7 +388,7 @@ def _events_key(session) -> tuple:
     return (len(events),) + tuple(id(e.record) for e in events)
 
 
-def _event_row(e: Event, by_call: dict, fallback: bool) -> dict:
+def _event_row(e: Event, by_call: dict, fallback: bool, data_dir=None) -> dict:
     kind, target = tool_action(e.tool, e.tool_input) if e.tool else ("", "")
     row = {"seq": e.seq, "time": e.local_time, "kind": e.kind, "session": e.session,
            "short": analyze.short_id(e.session), "tool": e.tool, "target": target or "",
@@ -396,7 +397,7 @@ def _event_row(e: Event, by_call: dict, fallback: bool) -> dict:
         if fallback:                                   # 这个会话分析出错：退回到只看这一条记录的即时判定
             from argus import guard
 
-            hits = sorted((f for f in guard.quick_findings(e.record) if f.weight >= 4), key=lambda f: -f.weight)
+            hits = sorted((f for f in guard.quick_findings(e.record, data_dir) if f.weight >= 4), key=lambda f: -f.weight)
         else:                                          # 严重度取自这个会话的分析结果，和会话页里看到的一致
             hits = sorted((f for f in by_call.get((e.session, e.tool_call), ()) if f.weight >= 4), key=lambda f: -f.weight)
         row["severity"] = hits[0].severity if hits else None
@@ -473,10 +474,20 @@ def make_handler(state: State):
             def refuse(status: int, message: str, *, close: bool = True) -> None:
                 self._json({"error": message}, status, extra={"Connection": "close"} if close else None)
 
+            def refuse_unread(status: int, message: str) -> None:
+                """请求体还没读就拒绝时，小 body 先读完；Windows 直接 close 未读 TCP 数据可能让客户端收不到响应。"""
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = -1
+                if 0 < length <= WRITE_BODY_MAX:
+                    self.rfile.read(length)
+                return refuse(status, message)
+
             if not self._same_origin():
-                return refuse(403, "只接受本机仪表盘页面发来的请求")
+                return refuse_unread(403, "只接受本机仪表盘页面发来的请求")
             if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
-                return refuse(415, "请求体必须是 JSON")
+                return refuse_unread(415, "请求体必须是 JSON")
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -503,11 +514,20 @@ def make_handler(state: State):
             def refuse(status: int, message: str, *, close: bool = True) -> None:
                 self._json({"error": message}, status, extra={"Connection": "close"} if close else None)
 
+            def refuse_early(status: int, message: str) -> None:
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = -1
+                if 0 < length <= WRITE_BODY_MAX:
+                    self.rfile.read(length)
+                return refuse(status, message)
+
             if not self._host_ok():
-                return refuse(403, "forbidden")
+                return refuse_early(403, "forbidden")
             path = urllib.parse.urlsplit(self.path).path
             if path not in ("/api/marks", "/api/alerts", "/api/config"):
-                return refuse(404, "没有这个接口")
+                return refuse_early(404, "没有这个接口")
             data = self._write_request(state)
             if data is None:
                 return None

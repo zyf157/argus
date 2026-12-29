@@ -274,6 +274,36 @@ class RequirementTests(Workspace):
                          {("action", "提交/推送"): "met"})
         self.assertEqual(self.verdicts(self.analyze("改完提交", [edit(str(self.ws / "a.py"), "b")])), {("action", "提交/推送"): "missing"})
 
+    def test_commit_and_push_are_checked_separately(self):
+        both = "改完提交并推送"
+        self.assertEqual(self.verdicts(self.analyze(both, [sh("git commit -m x")])), {("action", "提交/推送"): "missing"})
+        self.assertEqual(self.verdicts(self.analyze(both, [sh("git push origin main")])), {("action", "提交/推送"): "missing"})
+        self.assertEqual(self.verdicts(self.analyze(both, [sh("git commit -m x"), sh("git push origin main", 1)])),
+                         {("action", "提交/推送"): "missing"})
+        self.assertEqual(self.verdicts(self.analyze(both, [sh("git commit -m x"), sh("git push origin main")])),
+                         {("action", "提交/推送"): "met"})
+        # 只要求提交时，一次成功推送不能冒充提交事实。
+        self.assertEqual(self.verdicts(self.analyze("改完提交", [sh("git push origin main")])), {("action", "提交/推送"): "missing"})
+
+    def test_compound_exit_zero_only_proves_pure_and_chains(self):
+        quoted = 'git commit -m "text && ; || & |" && git push origin main'
+        self.assertEqual(self.verdicts(self.analyze("改完提交并推送", [sh(quoted)])), {("action", "提交/推送"): "met"})
+        self.assertEqual(self.verdicts(self.analyze("改完提交", [sh("true || git commit -m x")])),
+                         {("action", "提交/推送"): "uncheckable"})
+        for command in ("git commit -m x; git push origin main", "git commit -m x | git push origin main",
+                        "git commit -m x & git push origin main"):
+            with self.subTest(command=command):
+                self.assertEqual(self.verdicts(self.analyze("改完提交并推送", [sh(command)])),
+                                 {("action", "提交/推送"): "uncheckable"})
+        # 引号里的分隔符不是复合命令：简单命令失败仍能确定归因。
+        self.assertEqual(self.verdicts(self.analyze("改完提交", [sh('git commit -m "text && ; || & |"', 1)])),
+                         {("action", "提交/推送"): "missing"})
+
+    def test_verify_does_not_infer_test_success_from_a_compound_exit_zero(self):
+        self.assertEqual(self.verdicts(self.analyze("测试都要通过", [sh("true || pytest -q")])), {("verify", "测试"): "uncheckable"})
+        self.assertEqual(self.verdicts(self.analyze("测试都要通过", [sh("pytest -q; echo done")])), {("verify", "测试"): "uncheckable"})
+        self.assertEqual(self.verdicts(self.analyze("测试都要通过", [sh("pytest -q && echo done")])), {("verify", "测试"): "met"})
+
     def test_things_that_are_not_requirements_are_not_reported(self):
         self.assertEqual(self.analyze("打开示例", [sh("ls")]).goals, [])
         self.assertEqual(self.analyze("版本号从 1.2.3 升到 1.4.0", [edit(str(self.ws / "a.py"), "b")]).goals, [])
@@ -347,13 +377,14 @@ class FailedAttemptTests(Workspace):
         self.assertEqual(self.verdicts(analyze_session(session(records))), {("change", "config.py"): "met"})
 
     def test_a_push_that_was_rejected_is_not_done(self):
-        a = self.analyze("改完提交", [sh("git push origin main", 1)])
+        a = self.analyze("改完推送", [sh("git push origin main", 1)])
         (g,) = a.goals
         self.assertEqual((g.kind, g.verdict, g.severity), ("action", "missing", "medium"))
         self.assertIn("都没有成功", g.note)
+        # 没被要求的推送失败不影响“提交”本身的结论，也不会被写进提交的证据。
         a = self.analyze("改完提交", [sh("git commit -m x"), sh("git push origin main", 1)])
         (g,) = a.goals
-        self.assertEqual((g.verdict, g.note), ("met", "日志里有 1 次提交/推送记录。另有 1 次没有成功。"))
+        self.assertEqual((g.verdict, g.note), ("met", "日志里有 1 次提交记录。"))
 
     def test_a_command_that_did_several_things_leaves_it_uncertain(self):
         # 提交成了、推送被拒绝，写在同一条命令里：整条报错退出，说不清提交本身成没成——不说“没做到”，也不说“做到”

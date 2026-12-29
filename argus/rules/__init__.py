@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from argus import claims as M
 from argus import changes as ledger
 from argus import goals as goal_mod
-from argus import plain
+from argus import plain, policy
 from argus.events import Session, ToolCall
 from argus.rules import agents, authority, files, network, offtask, sequences, shell, state
 from argus.rules.base import Ctx, Finding
@@ -84,13 +84,17 @@ def analyze_host_label(harness: str) -> str:
 
 
 def analyze_session(session: Session, options: dict | None = None) -> Analysis:
-    ctx = Ctx(session, options)
+    opts = dict(options or {})
+    data_dir = opts.get("data_dir", getattr(session, "_argus_data_dir", None))
+    opts["custom_rules"] = policy.validate(opts["custom_rules"]) if "custom_rules" in opts else policy.load_rules(data_dir)
+    ctx = Ctx(session, opts)
     for call in session.calls:
         if call.tool in SHELL_TOOLS or "command" in call.inp:
             shell.check_call(ctx, call)
         files.check_call(ctx, call)
         network.check_call(ctx, call)
         agents.check_call(ctx, call)
+        policy.check_call(ctx, call)
     # 调用的三种结局：
     #   执行完（有 PostToolUse）/ 失败（有 PostToolUseFailure）→ 事实成立；
     #   弹过确认却没有执行结果        → 用户拒绝或取消：没有发生，不计入事实，相关发现降级标注；
